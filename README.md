@@ -17,17 +17,29 @@ altogether with a halt. A policy can also list **contract templates** the
 asset may enter, such as SeqDEX's guarded order: the verifier then recognises
 an order owned by a whitelisted holder as that holder's coin, and checks
 everything the order pays out. `programs/*.simf` are the programs;
-[`DESIGN.md`](DESIGN.md) is the design,
-and `STATUS.md` here is the record of what is proven against a node.
+[`DESIGN.md`](DESIGN.md) is the design, [`SPEC-dmt-v1.md`](SPEC-dmt-v1.md) is
+the tree format, and [`STATUS.md`](STATUS.md) is the record of what is enforced
+by consensus and proven against a node. The policy service that publishes
+snapshots and issues network-enforced assets is `openampd` in
+[`openamp`](https://github.com/ConcatenaLabs/openamp), which mirrors parts of
+this crate in Go and pins a copy of `vectors/addresses.json` in its tests. Node
+and consensus conventions live in
+[`Sequentia`](https://github.com/ConcatenaLabs/Sequentia).
 
 ## Build and test
 
 ```sh
 cargo build --release          # target/release/opendamp
 cargo test                     # the offline tests: builder, covenants, cosigner
+(cd gomirror && go test ./...) # the Go dmt-v1 mirror tests
 cargo test --test regtest -- --ignored --nocapture   # the proof against a node
 cargo test --test regtest_contracts -- --ignored --nocapture   # the asset in an order
 ```
+
+CI (`.github/workflows/tests.yml`) runs `cargo test --locked` and the Go mirror
+tests on pull requests and on `main`. The regtest proofs require a node and are
+not run in CI, so run them locally before any pull request that touches a
+covenant program or the transaction builder.
 
 The regtest proof spawns `sequentiad`: `$OPENDAMP_NODE_BIN`, or
 `../Sequentia/src/sequentiad`, a node checkout beside this one. It also runs
@@ -239,3 +251,46 @@ gomirror/        a Go mirror of the dmt-v1 tree, for the policy server
 SPEC-dmt-v1.md   the tree's specification
 STATUS.md        what is consensus-enforced, proven against a node
 ```
+
+## Development notes
+
+- **A program change moves every address.** The CMRs in `vectors/addresses.json`
+  are what wallets and `openampd` verify programs against, and an issued asset
+  is bound to its programs for life. When changing `programs/` or
+  `src/tapscript.rs`, regenerate `vectors/addresses.json` and
+  `vectors/contracts.json` (`opendamp vectors --snapshot ... --out ...`), then
+  update the Go mirrors in [`openamp`](https://github.com/ConcatenaLabs/openamp)
+  (`openampd/internal/damp/`, `openampd/internal/elements/simplicity.go`) and
+  its pinned copy of the vectors together.
+- **Policies without contracts keep identical verifier addresses.** Contract
+  recognisers are rendered only for listed templates, and the template list
+  commits in `rules_root`'s fourth slot, which is zero when none are listed.
+  Regenerating `vectors/addresses.json` from `examples/snapshot-seq0.json` must
+  reproduce the file byte for byte; any difference means existing verifier
+  addresses have moved.
+- **Four-per-byte Simplicity budget.** The covenants require Sequentia's
+  four-per-byte Simplicity execution budget
+  (`SIMPLICITY_BUDGET_PER_WITNESS_BYTE` in the node's `src/script/script.h`).
+  On a node without it they are unspendable by design.
+- **Verifier asset confinement invariant.** `q` units of the verifier asset `V`
+  must never exist outside a verifier covenant (see [`STATUS.md`](STATUS.md)
+  section 2 for why no covenant of the asset can check this). A halt burns `V`
+  to `OP_RETURN` and records it in `sequentia/verifier-token` (from
+  [`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts)),
+  the only place `V`'s reissuance token may live, which reissues `q` of `V`
+  only into a recorded verifier. Never move that token into a wallet.
+- **Contract template requirements.** A template joins
+  `contracts::WHITELISTABLE` only if every spending path refuses a transaction
+  without `q` of `V` at input 0 and the template names its owner among its
+  terms, ensuring the verifier runs on every spend of the contract's coin.
+  `contracts/` vendors the template's descriptor, pruned programs, and vectors
+  from `sequentia-contracts`, and `tests/contracts.rs` pins the constants in
+  `src/contracts.rs` to them. Templates are immutable: changing one produces a
+  new template and a new entry.
+- **Protocol invariants.** `dmt-v1` guards hash under domain `0x03`, never as
+  key leaves; `recv_after` does not bind the sender's own change; and `pi` is a
+  compile-time parameter committed in the verifier program. See
+  [`STATUS.md`](STATUS.md) and [`SPEC-dmt-v1.md`](SPEC-dmt-v1.md) for details.
+- **Contributing.** Pull requests target `main`. This repository is public:
+  never commit issuer keys, holder keys, or request files carrying real private
+  keys (`examples/` holds test material only).
