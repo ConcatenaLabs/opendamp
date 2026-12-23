@@ -203,6 +203,7 @@ fn the_contracts_vectors_are_current() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_opendamp"))
         .args(["derive", "--snapshot"])
         .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/snapshot-contracts.json"))
+        .args(["--issuer-key", snap["issuer_update_key"].as_str().unwrap()])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

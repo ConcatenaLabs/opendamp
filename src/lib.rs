@@ -10,6 +10,7 @@ pub mod hexutil;
 pub mod net;
 pub mod policy;
 pub mod programs;
+pub mod snapshot;
 pub mod tapscript;
 pub mod txbuild;
 

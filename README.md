@@ -78,6 +78,42 @@ not know is an error. `openampd`'s `derive_snapshot` and `derive_current` carry
 all three; `examples/snapshot-seq0.json` is a document in this form, and
 `examples/snapshot-contracts.json` the same policy listing the guarded order.
 
+**A snapshot is authenticated before anything is derived from it.** It decides
+every address: with another `verifier_asset`, another `q` or one more whitelist
+entry, `C_U(owner)` is a different script, and coins sent there answer to a
+policy the issuer never published. So every command that reads a snapshot
+takes the issuer's update key from the command line, not from the document:
+
+```sh
+opendamp derive --snapshot examples/snapshot-seq0.json \
+    --issuer-key 56b328b30c8bf5839e24058747879408bdb36241dc9c2e7c619faa12b2920967
+```
+
+`--issuer-key X` requires the document to name `X` as its `issuer_update_key`
+and its `issuer_sig` to be `X`'s signature over the snapshot
+([`SPEC-dmt-v1.md`](SPEC-dmt-v1.md) section 10). The key is the one the asset's
+registry contract commits to ([`DESIGN.md`](DESIGN.md) section 5), so it is
+known from the asset id and not from whoever served the snapshot. A document
+that names its own key and is signed with it proves nothing by that, since
+whoever wrote it chose both; without `--issuer-key` the command stops.
+
+`--allow-unsigned-snapshot` (a bare switch) is the explicit way past that, for
+the two documents nothing can authenticate: an issuer's own draft, which
+`openampd` hands out as `derive_snapshot` before it is signed, and a genesis
+snapshot published unsigned, whose binding fact is the verifier output on
+chain. The command says on stderr that the snapshot is used unauthenticated.
+The switch waives the proof and never a disproof: an `issuer_sig` that is
+present and does not cover the document, or a document naming another key than
+the one pinned, is refused with or without it. `issuer-update` and `halt` pin
+the key of `--issuer-privkey` when no `--issuer-key` is given, for both
+snapshots, so an update cannot move the verifier to a covenant another key
+updates.
+
+The signature covers the snapshot and not the three members beside it. The key
+is checked by what it verifies; a wrong `network` or `genesis` changes how an
+address is written and which chain a signature is valid on, and nothing about
+the policy.
+
 The tool recomputes both roots and `pi` from the entries and refuses a
 document whose declared `pi` or roots disagree with them, a list published by
 `url` rather than inline, a non-empty `windows`, a contract list out of order
@@ -86,8 +122,12 @@ know, so a document can never state a rule the programs do not enforce.
 Nothing needs a node: the snapshot plus explicit coin data is enough, and what
 a command prints is broadcast with `sendrawtransaction`.
 
+Every command below that takes `--snapshot` also takes `--issuer-key X` or
+`--allow-unsigned-snapshot`, as above.
+
 | command | what it does |
 |---|---|
+| `snapshot-sign --snapshot S --issuer-privkey HEX [--out FILE]` | the snapshot with `issuer_sig` set: the issuer's signature over the document as they read it, which is what makes it the published form. It prints the snapshot hash and the signed message, and refuses a snapshot that would not load or that names another key |
 | `derive --snapshot S [--owner X]...` | the policy's addresses and program identities: `C_V(pi)`, every `C_U(owner)`, the CMRs of the user, verifier and issuer programs, `pi` itself |
 | `registry --snapshot S` | the CMR pinning document a wallet or a registrar verifies programs against (`vectors/addresses.json` is the published one) |
 | `vectors --snapshot S [--out FILE]` | golden derivation vectors, so an independent implementation can check its taproot construction byte for byte |

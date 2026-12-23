@@ -24,6 +24,7 @@
     "limit": null,
     "windows": []
   },
+  "issuer_sig": "1a25c8779db30fffb7eae2b2fc0d0d7c29b104ebf6a4b5ed919268307376729270b4a88bededd0ee6621921098f394a7a0d74fdece9bb21facdee03234b47164",
   "issuer_update_key": "56b328b30c8bf5839e24058747879408bdb36241dc9c2e7c619faa12b2920967",
   "network": "testnet"
 }

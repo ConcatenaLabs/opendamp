@@ -2,6 +2,10 @@
 //! (DESIGN.md section 4), byte for byte the form openampd publishes and hands
 //! out as `derive_snapshot`: declared `pi` and list roots, blacklist entries as
 //! outpoint policy keys, `windows`, `issuer_sig`. These run the built binary.
+//!
+//! What a document states is the subject here, not who signed it: apart from
+//! the first test, each document is read unsigned and explicitly allowed.
+//! `tests/snapshot_auth.rs` covers the signature.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,8 +28,16 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Run `opendamp derive` on a document; Ok(stdout) or Err(stderr).
+/// Run `opendamp derive` on a document as an unsigned one; Ok(stdout) or
+/// Err(stderr).
 fn derive(doc: &serde_json::Value) -> Result<String, String> {
+    let mut unsigned = doc.clone();
+    unsigned.as_object_mut().unwrap().remove("issuer_sig");
+    derive_with(&unsigned, &["--allow-unsigned-snapshot"])
+}
+
+/// Run `opendamp derive` on a document exactly as it is, with these arguments.
+fn derive_with(doc: &serde_json::Value, args: &[&str]) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!("opendamp-snapfmt-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{:016x}.json", rand_name(doc)));
@@ -33,6 +45,7 @@ fn derive(doc: &serde_json::Value) -> Result<String, String> {
     let out = Command::new(bin())
         .args(["derive", "--snapshot"])
         .arg(&path)
+        .args(args)
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
@@ -57,11 +70,14 @@ fn line<'a>(out: &'a str, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {label} line in {out}"))
 }
 
+/// The examples are in the published form, signature included, and read as
+/// they are against the issuer key they were published under.
 #[test]
 fn reads_the_published_form_and_checks_its_declarations() {
     for name in ["snapshot-seq0.json", "snapshot-seq1.json"] {
         let doc = example(name);
-        let out = derive(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let issuer = doc["issuer_update_key"].as_str().unwrap();
+        let out = derive_with(&doc, &["--issuer-key", issuer]).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(line(&out, "pi"), doc["pi"].as_str().unwrap(), "{name}");
         assert_eq!(
             line(&out, "whitelist root"),
