@@ -316,7 +316,7 @@ fn load_snapshot(path: &str) -> Result<(Snapshot, Ctx), String> {
             snap.tree
         ));
     }
-    let net = Net::from_name(&snap.network, snap.genesis.as_deref())?;
+    let net = Net::parse(&snap.network, snap.genesis.as_deref()).map_err(|e| format!("{path}: {e}"))?;
     let params = AssetParams {
         asset_a: asset(&snap.asset)?,
         asset_v: asset(&snap.verifier_asset)?,

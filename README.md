@@ -70,11 +70,13 @@ ascending order) and, once published, `issuer_sig`. A blacklist entry is an outp
 `SHA256(txid || BE32(vout))` with the txid in internal byte order, in hex;
 `opendamp outpoint-key --txid T --vout N` prints it. Beside the snapshot the
 document carries what a derivation needs and the snapshot does not: the
-issuer's `issuer_update_key`, the `network` (`testnet` or `regtest`), and on
-regtest the chain's `genesis` hash. `openampd`'s `derive_snapshot` and
-`derive_current` carry all three; `examples/snapshot-seq0.json` is a document
-in this form, and `examples/snapshot-contracts.json` the same policy listing
-the guarded order.
+issuer's `issuer_update_key`, the `network` (`mainnet`, also written
+`sequentia`; `testnet`; or `regtest`), and on mainnet and regtest the chain's
+`genesis` hash. The testnet's genesis is built in; the mainnet's is not fixed
+until launch, so it is stated rather than assumed, and a network the tool does
+not know is an error. `openampd`'s `derive_snapshot` and `derive_current` carry
+all three; `examples/snapshot-seq0.json` is a document in this form, and
+`examples/snapshot-contracts.json` the same policy listing the guarded order.
 
 The tool recomputes both roots and `pi` from the entries and refuses a
 document whose declared `pi` or roots disagree with them, a list published by
