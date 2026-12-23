@@ -35,9 +35,10 @@ use opendamp::tapscript::{
 };
 use opendamp::elements::{confidential, Transaction, TxOut};
 use opendamp::txbuild::{
-    attach_policy_verifier, build_transfer, complete_issuer_op, complete_issuer_op_recording, complete_transfer,
-    cosign_transfer, covenant_env, regulated_flows, sig_all_digest, sign_user_input, AInput, AOutput, Ctx, Flow,
-    IssuerReq, PolicySpend, TokenRecord, TransferReq,
+    attach_policy_verifier, budget_weight, build_transfer, checked_total, complete_issuer_op,
+    complete_issuer_op_recording, complete_transfer, cosign_transfer, covenant_env, regulated_flows,
+    sig_all_digest, sign_user_input, AInput, AOutput, Ctx, Flow, IssuerReq, PolicySpend,
+    TokenRecord, TransferReq,
 };
 
 fn main() {
@@ -977,23 +978,27 @@ fn cmd_transfer_cosign(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("bad sender key: {e}"))?
         .x_only_public_key()
         .0;
-    let mut spent = 0u64;
-    let mut paid = 0u64;
+    // The values are another party's, read from a file: a total that wrapped
+    // would tell the signer they are spending and paying less than they are.
+    let mut spent = Vec::new();
+    let mut paid = Vec::new();
     for flow in regulated_flows(&ctx, &tx, &prevouts, &sender, &candidates)? {
         match flow {
             Flow::Input { index, value } => {
-                spent += value;
+                spent.push(value);
                 eprintln!("input {index}: {value} atoms of the asset from C_U({sender})");
             }
             Flow::Change { index, value } => {
                 eprintln!("output {index}: {value} atoms back to C_U({sender}) (change)");
             }
             Flow::Payment { index, to, value } => {
-                paid += value;
+                paid.push(value);
                 eprintln!("output {index}: {value} atoms of the asset to C_U({to})");
             }
         }
     }
+    let spent = checked_total(spent, "the values of the sender's inputs")?;
+    let paid = checked_total(paid, "the payments to other owners")?;
     eprintln!(
         "signing as {sender}: {spent} atoms spent, {paid} paid to others, {} kept, \
          nLockTime {}",
@@ -1254,7 +1259,7 @@ fn cmd_contract_verifier(args: &Args) -> Result<(), String> {
     eprintln!(
         "verifier input 0: leaf {}, witness {size} B, cost {cost} milli-WU, budget {} WU",
         shape.name(),
-        (size as u64 * opendamp::txbuild::BUDGET_PER_WITNESS_BYTE + 50).min(4_000_050)
+        budget_weight(size)
     );
     doc.tx = hex(&tx.serialize());
     let out = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;

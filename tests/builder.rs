@@ -8,7 +8,10 @@ use opendamp::elements::secp256k1_zkp::{Keypair, Secp256k1, XOnlyPublicKey};
 use opendamp::elements::{confidential, AssetId, BlockHash, OutPoint, Script, Txid};
 use opendamp::net::Net;
 use opendamp::programs::{AssetParams, Shape, CANONICAL};
-use opendamp::txbuild::{build_transfer, payments_to_others, Ctx, TransferReq};
+use opendamp::txbuild::{
+    build_transfer, build_transfer_unchecked, checked_total, complete_issuer_op, payments_to_others, Ctx,
+    IssuerReq, TransferReq,
+};
 
 fn key(byte: u8) -> ([u8; 32], XOnlyPublicKey) {
     let mut sk = [byte; 32];
@@ -160,7 +163,7 @@ fn a_blinded_payment_is_refused_rather_than_counted_as_zero() {
 /// to break the invariant confinement rests on, so the request type names it.
 #[test]
 fn a_halt_that_parks_the_verifier_asset_is_flagged() {
-    use opendamp::txbuild::{burn_spk, IssuerReq};
+    use opendamp::txbuild::burn_spk;
     let (_, fee_key) = key(3);
     let burn = IssuerReq::halt_to_burn(
         outpoint(0x22, 0),
@@ -188,4 +191,120 @@ fn a_halt_that_parks_the_verifier_asset_is_flagged() {
         ..parked
     };
     assert!(!update.halt_leaves_live_verifier_asset());
+}
+
+/// Input values come from a request, and their total must not wrap.
+///
+/// Summed without a check, two coins of `2^63` total zero in a release build
+/// and `2^63 + 2^63 + 50_000` totals 50,000: the first refuses a funded
+/// transfer for the wrong reason, and the second passes the funding check and
+/// lays out a transaction whose change is whatever the wrapped total leaves.
+/// Neither is a transaction a node would accept, and neither should be built.
+#[test]
+fn build_refuses_input_values_whose_total_overflows() {
+    let (_, alice) = key(1);
+    let (_, bob) = key(2);
+    let ctx = test_ctx(&[alice, bob]);
+    let half = 1u64 << 63;
+
+    let wraps_to = |values: &[u64]| values.iter().fold(0u64, |acc, v| acc.wrapping_add(*v));
+    for values in [
+        vec![half, half],                 // wraps to 0: under the amount
+        vec![half, half, 50_000],         // wraps to 50,000: over the amount
+        vec![u64::MAX, 20_001],           // wraps to exactly the amount
+        vec![u64::MAX, 1],                // the smallest overflow there is
+    ] {
+        let mut req = transfer_req(alice, bob);
+        req.sender_utxos = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (outpoint(0x11, i as u32), *v))
+            .collect();
+        for build in [build_transfer, build_transfer_unchecked] {
+            let err = build(&ctx, &req).err().unwrap_or_else(|| {
+                panic!("values {values:?} wrap to {} and were built", wraps_to(&values))
+            });
+            assert!(err.contains("overflow a u64"), "{values:?}: {err}");
+        }
+    }
+
+    // The largest total that does fit is still a transfer, change and all.
+    let mut req = transfer_req(alice, bob);
+    req.sender_utxos = vec![(outpoint(0x11, 0), u64::MAX - 1), (outpoint(0x11, 1), 1)];
+    let built = build_transfer(&ctx, &req).expect("a total of u64::MAX fits");
+    let change = built
+        .a_outputs
+        .iter()
+        .find(|(_, owner)| *owner == alice)
+        .map(|(i, _)| built.tx.output[*i].value.explicit().unwrap())
+        .expect("change");
+    assert_eq!(change, u64::MAX - req.amount);
+}
+
+#[test]
+fn build_refuses_to_spend_more_than_the_inputs_hold() {
+    let (_, alice) = key(1);
+    let (_, bob) = key(2);
+    let ctx = test_ctx(&[alice, bob]);
+
+    let mut req = transfer_req(alice, bob);
+    req.amount = 50_001;
+    let err = build_transfer(&ctx, &req).err().unwrap();
+    assert!(err.contains("hold 50000 atoms of A, need 50001"), "{err}");
+
+    // No coins at all is a total of zero, not an error of its own.
+    req.sender_utxos.clear();
+    let err = build_transfer(&ctx, &req).err().unwrap();
+    assert!(err.contains("hold 0 atoms of A"), "{err}");
+
+    // Spending exactly what is there leaves no change output.
+    let mut req = transfer_req(alice, bob);
+    req.amount = 50_000;
+    let built = build_transfer(&ctx, &req).expect("an exact spend");
+    assert_eq!(built.a_outputs.len(), 1);
+}
+
+/// A fee larger than the coin that pays it is refused by the transfer builder
+/// and by the issuer's, never subtracted.
+#[test]
+fn a_fee_larger_than_its_coin_is_refused() {
+    let (_, alice) = key(1);
+    let (_, bob) = key(2);
+    let ctx = test_ctx(&[alice, bob]);
+
+    let mut req = transfer_req(alice, bob);
+    req.fee_amount = 10_001;
+    let err = build_transfer(&ctx, &req).err().unwrap();
+    assert!(err.contains("holds 10000 atoms, less than the fee of 10001"), "{err}");
+    req.fee_amount = u64::MAX;
+    assert!(build_transfer(&ctx, &req).is_err());
+
+    // The whole coin as the fee is allowed, and leaves no fee change.
+    req.fee_amount = 10_000;
+    let built = build_transfer(&ctx, &req).expect("the whole coin as fee");
+    assert_eq!(built.tx.output.len(), 4, "verifier, payment, change, fee");
+
+    let (issuer_sk, _) = key(9);
+    let (fee_sk, fee_key) = key(3);
+    let halt = IssuerReq::halt_to_burn(
+        outpoint(0x22, 0),
+        (outpoint(0x33, 0), asset(0xcc), 10_000),
+        fee_key,
+        10_001,
+        Script::from(vec![0x51]),
+    );
+    let err = complete_issuer_op(&ctx, None, &halt, &issuer_sk, &fee_sk).err().unwrap();
+    assert!(err.contains("holds 10000 atoms, less than the fee of 10001"), "{err}");
+}
+
+#[test]
+fn checked_total_sums_or_names_what_overflowed() {
+    assert_eq!(checked_total([], "values").unwrap(), 0);
+    assert_eq!(checked_total([1, 2, 3], "values").unwrap(), 6);
+    assert_eq!(checked_total([u64::MAX - 1, 1], "values").unwrap(), u64::MAX);
+    let err = checked_total([u64::MAX, 1], "the coin values").unwrap_err();
+    assert!(err.starts_with("the coin values overflow a u64"), "{err}");
+    // Overflow anywhere in the list, whatever follows it.
+    assert!(checked_total([u64::MAX, 1, 0, 0], "values").is_err());
+    assert!(checked_total([1, u64::MAX, u64::MAX, 2], "values").is_err());
 }

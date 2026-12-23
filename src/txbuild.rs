@@ -377,27 +377,50 @@ pub fn payments_to_others(
     Ok(total)
 }
 
+/// The total of a list of coin values, or an error if it does not fit a `u64`.
+///
+/// The values come from a request, a file or another party's transaction, and
+/// no real coins sum past `u64::MAX`. A plain sum would wrap in a release
+/// build: a total that came out small would refuse a transfer that is funded,
+/// and one that came out large enough would pass the funding check and commit
+/// to change that is not there.
+pub fn checked_total(
+    values: impl IntoIterator<Item = u64>,
+    what: &str,
+) -> Result<u64, String> {
+    values
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| format!("{what} overflow a u64: no real coins sum to that"))
+}
+
+/// What is left of a fee coin once the fee is paid.
+fn change_after_fee(fee_value: u64, fee_amount: u64) -> Result<u64, String> {
+    fee_value.checked_sub(fee_amount).ok_or_else(|| {
+        format!("the fee coin holds {fee_value} atoms, less than the fee of {fee_amount}")
+    })
+}
+
 pub fn build_transfer_unchecked(ctx: &Ctx, req: &TransferReq) -> Result<BuiltTransfer, String> {
     let cv = ctx.cv_info();
     let cu_sender = ctx.cu_info(&req.sender);
     let cu_recipient = ctx.cu_info(&req.recipient);
 
-    let total_in: u64 = req.sender_utxos.iter().map(|(_, v)| v).sum();
-    if total_in < req.amount {
-        return Err(format!(
+    let total_in = checked_total(
+        req.sender_utxos.iter().map(|(_, v)| *v),
+        "the sender's UTXO values",
+    )?;
+    let change = total_in.checked_sub(req.amount).ok_or_else(|| {
+        format!(
             "sender UTXOs hold {total_in} atoms of A, need {}",
             req.amount
-        ));
-    }
-    let change = total_in - req.amount;
+        )
+    })?;
     let (fee_op, fee_asset, fee_value) = req.fee_utxo.clone();
     if fee_asset == ctx.params.asset_a {
         return Err("fee must not be paid in the regulated asset".into());
     }
-    if fee_value < req.fee_amount {
-        return Err("fee UTXO smaller than fee".into());
-    }
-    let fee_change = fee_value - req.fee_amount;
+    let fee_change = change_after_fee(fee_value, req.fee_amount)?;
 
     // Inputs: [0] verifier, [1..] sender C_U inputs, [last] fee.
     let mut inputs = vec![plain_input(req.verifier_outpoint)];
@@ -555,8 +578,19 @@ pub const BUDGET_PER_WITNESS_BYTE: u64 = 4;
 const BUDGET_OFFSET: u64 = 50;
 const BUDGET_MAX: u64 = 4_000_050;
 
+/// The budget a witness stack of `stack_bytes` buys, in weight units. The cap
+/// is reached long before the arithmetic could overflow, and saturating keeps
+/// that true for any size.
+pub fn budget_weight(stack_bytes: usize) -> u64 {
+    u64::try_from(stack_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(BUDGET_PER_WITNESS_BYTE)
+        .saturating_add(BUDGET_OFFSET)
+        .min(BUDGET_MAX)
+}
+
 fn budget_milliweight(stack_bytes: usize) -> u64 {
-    (stack_bytes as u64 * BUDGET_PER_WITNESS_BYTE + BUDGET_OFFSET).min(BUDGET_MAX) * 1000
+    budget_weight(stack_bytes) * 1000
 }
 
 fn cost_milliweight(cost: simplicityhl::simplicity::Cost) -> u32 {
@@ -829,7 +863,7 @@ impl WitnessReport {
 
     /// Weight units the verifier program consumes (cost rounded up).
     pub fn verifier_weight(&self) -> usize {
-        (self.verifier_cost as usize + 999) / 1000
+        self.verifier_cost.div_ceil(1000) as usize
     }
 }
 
@@ -1373,10 +1407,7 @@ fn issuer_op(
         (None, None) => return Err("issuer op needs a new policy context or a halt script".into()),
     };
     let (fee_op, fee_asset, fee_value) = req.fee_utxo.clone();
-    if fee_value < req.fee_amount {
-        return Err("fee UTXO smaller than fee".into());
-    }
-    let fee_change = fee_value - req.fee_amount;
+    let fee_change = change_after_fee(fee_value, req.fee_amount)?;
 
     let mut inputs = vec![plain_input(req.verifier_outpoint)];
     let mut prevouts = vec![explicit_out(
