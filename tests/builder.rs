@@ -297,6 +297,97 @@ fn a_fee_larger_than_its_coin_is_refused() {
     assert!(err.contains("holds 10000 atoms, less than the fee of 10001"), "{err}");
 }
 
+/// An update moves the verifier between two versions of one asset's policy on
+/// one chain. A next policy that differs in what the asset's contract fixes, or
+/// in the chain, compiles to a verifier the coin it is handed does not answer
+/// to; the builder refuses it before it builds or signs, and names the member.
+#[test]
+fn an_update_to_another_assets_policy_is_refused_before_anything_is_signed() {
+    use opendamp::dmt::Entry;
+    use opendamp::programs::NO_LIMIT;
+    let (issuer_sk, issuer) = key(9);
+    let (_, other_issuer) = key(8);
+    let (fee_sk, fee_key) = key(3);
+    let (_, alice) = key(1);
+    let params = AssetParams { asset_a: asset(0xaa), asset_v: asset(0xbb), q: 1000 };
+    let genesis = |b: u8| BlockHash::from_str(&format!("{:064x}", b)).unwrap();
+    let net = Net::regtest(genesis(7));
+    let policy = |net: Net, params: AssetParams, issuer: XOnlyPublicKey, seq: u64| {
+        Ctx::with_policy(net, params, issuer, vec![Entry::unrestricted(alice.serialize())], &[], NO_LIMIT, seq)
+            .expect("programs compile")
+    };
+    let current = policy(net, params, issuer, 4);
+    let req = IssuerReq {
+        verifier_outpoint: outpoint(0x22, 0),
+        halt_spk: None,
+        fee_utxo: (outpoint(0x33, 0), asset(0xcc), 10_000),
+        fee_key,
+        fee_amount: 400,
+        fee_change_spk: Script::from(vec![0x51]),
+    };
+
+    let strangers = [
+        ("asset", policy(net, AssetParams { asset_a: asset(0xab), ..params }, issuer, 5)),
+        ("verifier_asset", policy(net, AssetParams { asset_v: asset(0xbc), ..params }, issuer, 5)),
+        ("q", policy(net, AssetParams { q: 1001, ..params }, issuer, 5)),
+        ("issuer_update_key", policy(net, params, other_issuer, 5)),
+        ("a network whose addresses read", policy(Net::mainnet(genesis(7)), params, issuer, 5)),
+        ("genesis", policy(Net::regtest(genesis(8)), params, issuer, 5)),
+    ];
+    for (what, next) in &strangers {
+        let refusals = [
+            current.check_same_asset(next),
+            current.check_successor(next),
+            complete_issuer_op(&current, Some(next), &req, &issuer_sk, &fee_sk).map(drop),
+        ];
+        for refusal in refusals {
+            let e = refusal.expect_err(what);
+            assert!(e.contains(&format!("the next policy states {what} ")), "{what}: {e}");
+        }
+    }
+
+    // The next version of the same policy is what an update is for.
+    let next = policy(net, params, issuer, 5);
+    current.check_successor(&next).expect("seq 5 follows seq 4");
+    let tx = complete_issuer_op(&current, Some(&next), &req, &issuer_sk, &fee_sk).expect("the update");
+    assert_eq!(tx.output[0].script_pubkey, next.cv_info().script_pubkey);
+
+    // A halt names no next policy, and is held to none.
+    let halt = IssuerReq { halt_spk: Some(opendamp::txbuild::burn_spk()), ..req };
+    complete_issuer_op(&current, None, &halt, &issuer_sk, &fee_sk).expect("the halt");
+}
+
+/// `seq` increments by one on every update: the version a publisher will take
+/// next, and no other, follows the current one.
+#[test]
+fn only_the_next_sequence_number_succeeds_a_policy() {
+    let (_, issuer) = key(9);
+    let (_, alice) = key(1);
+    let params = AssetParams { asset_a: asset(0xaa), asset_v: asset(0xbb), q: 1000 };
+    let net = Net::regtest(BlockHash::from_str(&format!("{:064x}", 7u8)).unwrap());
+    let at = |seq: u64| {
+        let entries = vec![opendamp::dmt::Entry::unrestricted(alice.serialize())];
+        Ctx::with_policy(net, params, issuer, entries, &[], opendamp::programs::NO_LIMIT, seq)
+            .expect("programs compile")
+    };
+    let current = at(4);
+    current.check_successor(&at(5)).expect("seq 5 follows seq 4");
+    // The same version again, a rollback, a skipped version.
+    for seq in [4, 3, 0, 6] {
+        let next = at(seq);
+        current.check_same_asset(&next).expect("the same asset, whatever its seq");
+        let e = current.check_successor(&next).expect_err("not the next version");
+        assert!(
+            e.contains(&format!("the next policy is seq {seq} and the current one seq 4")),
+            "{e}"
+        );
+    }
+    // The last sequence number has no successor, and does not wrap to one.
+    let last = at(u64::MAX);
+    assert!(last.check_successor(&at(0)).is_err());
+    assert!(last.check_successor(&current).is_err());
+}
+
 #[test]
 fn checked_total_sums_or_names_what_overflowed() {
     assert_eq!(checked_total([], "values").unwrap(), 0);

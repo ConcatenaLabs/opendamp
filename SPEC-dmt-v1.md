@@ -308,6 +308,37 @@ The same principle governs the snapshot as a whole: the CLI parses it with
 rather than a silently ignored field. An issuer must not be able to publish a
 rule that does not bind.
 
+That reaches into the whitelist entries. An entry is published in one of two
+shapes and no other:
+
+```
+"<key>"                                                  no height bound
+{"key": "<key>", "send_after": h, "recv_after": h'}      a bound: both heights, 0 for the one that does not bind
+```
+
+A bounded entry states exactly those three members. A reader may take a
+hand-written object that omits a height as 0 for it; it must refuse an object
+with any other member, since a bound it does not know (`send_until`, say) is a
+rule no leaf commits to. Which shape an entry is written in is part of the
+bytes the issuer signs (section 10), so a publisher writes the bare key for an
+entry with no bound and the object only for one that has a bound.
+
+### Policy versions
+
+`seq` starts at 0 and increments by one on every update, and `prev_pi` is the
+`pi` of the version before, `null` at seq 0. A tool that signs an update from
+one snapshot to the next checks, before it builds the transaction, that the
+next one
+
+- states the same `asset`, `verifier_asset` and `q`, and is read under the same
+  issuer key, network and genesis,
+- has `seq` equal to the current `seq + 1`, and
+- states, if it states a `prev_pi`, the current `pi`.
+
+The signature of section 10 does not stand in for this. It shows each snapshot
+is the issuer's; an issuer signs one for every asset and every version, and
+the network and genesis are not signed at all.
+
 ## 10. Snapshot authentication
 
 Sections 1 to 9 make a snapshot checkable against itself: both roots and `pi`
@@ -362,6 +393,16 @@ chain's sighash a witness commits to; a wrong one yields an address in another
 chain's format and signatures no node on the right chain accepts, and changes
 nothing about the policy.
 
+`network` is `mainnet` (also written `sequentia`), `testnet` or `regtest`
+(also written `elementsregtest`), spelt exactly so; any other value is an
+error. `genesis` is required on mainnet and regtest, and on the testnet, whose
+genesis is fixed, it is optional and must be the testnet's when stated. A
+document with no `network` member is read as `testnet`. That is a
+compatibility default, so that a document written without the member goes on
+deriving the addresses it always has, and nothing more: a publisher states
+`network` on every document it writes, and a reader supplies no other default
+for it.
+
 Golden vector, the snapshot `openampd` pins its own serialization with:
 
 ```
@@ -392,8 +433,13 @@ that it is intact, since whoever wrote it chose both.
 | either | present and does not verify under the key the document names | **refused, always** |
 
 An `issuer_sig` that is `null` or the empty string is absent: an unsigned
-genesis snapshot is published with an empty one. Anything else that is not 64
-bytes of hex is a signature that does not verify.
+genesis snapshot is published with an empty one. A signature is exactly 128
+hexadecimal digits, in either case, and nothing else: no `0x` before them and
+no whitespace before, after or among them. That is what Go's
+`hex.DecodeString` takes, which is how `openampd` reads the member, so the two
+implementations agree on which documents are signed. Anything else is a
+malformed signature and the document is refused, always, as one whose
+signature does not verify is.
 
 Allowing an unsigned snapshot waives the proof and never a disproof, which is
 why the two **always** rows do not depend on it. It exists for the two

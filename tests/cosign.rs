@@ -16,7 +16,8 @@ use opendamp::elements::{
 use opendamp::net::Net;
 use opendamp::programs::{AssetParams, Shape};
 use opendamp::txbuild::{
-    build_transfer, complete_transfer, cosign_transfer, regulated_flows, Ctx, Flow, TransferReq,
+    build_transfer, complete_transfer, cosign_transfer, reconcile_flows, regulated_flows, Ctx, Flow,
+    FlowTotals, TransferReq,
 };
 
 fn key(byte: u8) -> ([u8; 32], XOnlyPublicKey) {
@@ -253,4 +254,262 @@ fn names_the_window_a_locktime_misses() {
     let err = cosign_transfer(&ctx, &early, &built.prevouts, &alice_sk, &[bob], true)
         .expect_err("bob cannot receive yet");
     assert!(err.contains("cannot receive before height 500"), "{err}");
+}
+
+/// The three figures a signer is shown are held to each other before any of
+/// them is shown: the sender's inputs equal the payments plus the change, to
+/// the atom. "Kept" is never a difference the outputs do not carry, and never
+/// a negative one rounded to zero.
+#[test]
+fn the_figures_a_signer_is_shown_must_balance() {
+    let (_, bob) = key(2);
+    let (_, carol) = key(4);
+    let input = |value| Flow::Input { index: 1, value };
+    let change = |value| Flow::Change { index: 2, value };
+    let pay = |value| Flow::Payment { index: 1, to: bob, value };
+    let totals = |spent, paid, kept| FlowTotals { spent, paid, kept };
+
+    assert_eq!(
+        reconcile_flows(&[input(50_000), pay(20_000), change(30_000)]).unwrap(),
+        totals(50_000, 20_000, 30_000)
+    );
+    // Several of each, a spend with no change, a consolidation that pays nobody.
+    let several = [
+        input(30_000),
+        input(20_000),
+        pay(15_000),
+        Flow::Payment { index: 3, to: carol, value: 5_000 },
+        change(10_000),
+        change(20_000),
+    ];
+    assert_eq!(reconcile_flows(&several).unwrap(), totals(50_000, 20_000, 30_000));
+    assert_eq!(reconcile_flows(&[input(7), pay(7)]).unwrap(), totals(7, 7, 0));
+    assert_eq!(reconcile_flows(&[input(7), change(7)]).unwrap(), totals(7, 0, 7));
+    assert_eq!(reconcile_flows(&[]).unwrap(), totals(0, 0, 0));
+    assert_eq!(
+        reconcile_flows(&[input(u64::MAX), pay(u64::MAX - 1), change(1)]).unwrap(),
+        totals(u64::MAX, u64::MAX - 1, 1)
+    );
+
+    // More paid out than spent. A saturating difference would call this
+    // "0 kept" and go on to sign.
+    for flows in [
+        vec![input(50_000), pay(50_001)],
+        vec![input(50_000), pay(60_000), change(0)],
+        vec![input(50_000), pay(30_000), Flow::Payment { index: 3, to: carol, value: 30_000 }],
+        vec![pay(1)],
+    ] {
+        let e = reconcile_flows(&flows).unwrap_err();
+        assert!(e.contains("pays out more than it takes in"), "{e}");
+    }
+
+    // Change that is not what is left, in either direction, or that is there
+    // when nothing is left, or missing when something is.
+    for (flows, left, carried) in [
+        (vec![input(50_000), pay(20_000), change(30_001)], 30_000u64, 30_001u64),
+        (vec![input(50_000), pay(20_000), change(29_999)], 30_000, 29_999),
+        (vec![input(50_000), pay(50_000), change(1)], 0, 1),
+        (vec![input(50_000), pay(20_000)], 30_000, 0),
+        (vec![change(5)], 0, 5),
+    ] {
+        let e = reconcile_flows(&flows).unwrap_err();
+        assert!(e.contains("the asset does not balance"), "{e}");
+        assert!(
+            e.contains(&format!("leaves {left}, but the outputs back to the sender carry {carried}")),
+            "{e}"
+        );
+    }
+
+    // No total wraps into one that balances.
+    let half = 1u64 << 63;
+    for (flows, what) in [
+        (vec![input(half), input(half), pay(0)], "the values of the sender's inputs"),
+        (vec![input(5), pay(half), pay(half + 5)], "the payments to other owners"),
+        (vec![input(5), change(half), change(half + 5)], "the outputs back to the sender"),
+    ] {
+        let e = reconcile_flows(&flows).unwrap_err();
+        assert!(e.contains(what) && e.contains("overflow a u64"), "{e}");
+    }
+}
+
+/// A transaction another party laid out, and the values beside it in the file,
+/// are read as they stand: one edited so that it no longer balances is caught
+/// from the flows, and what the cosigner would refuse about the asset's coins
+/// is refused by the summary too, never scored as zero or left out.
+#[test]
+fn a_transaction_that_does_not_balance_is_caught_from_its_flows() {
+    let (_, alice) = key(1);
+    let (_, bob) = key(2);
+    let ctx = test_ctx(&[alice, bob]);
+    let built = build_transfer(&ctx, &transfer_req(alice, bob)).expect("builds");
+    let output_of = |owner: XOnlyPublicKey| {
+        built.a_outputs.iter().find(|(_, k)| *k == owner).map(|(i, _)| *i).expect("an output of A")
+    };
+    let (payment, change) = (output_of(bob), output_of(alice));
+    let spent_input = built.user_inputs[0];
+    let reconciled = |tx: &Transaction, prevouts: &[TxOut]| {
+        reconcile_flows(&regulated_flows(&ctx, tx, prevouts, &alice, &[bob]).expect("resolves"))
+    };
+
+    assert_eq!(
+        reconciled(&built.tx, &built.prevouts).unwrap(),
+        FlowTotals { spent: 50_000, paid: 20_000, kept: 30_000 }
+    );
+
+    let mut overpaid = built.tx.clone();
+    overpaid.output[payment].value = confidential::Value::Explicit(50_001);
+    let e = reconciled(&overpaid, &built.prevouts).unwrap_err();
+    assert!(e.contains("pays 50001 atoms") && e.contains("spends only 50000"), "{e}");
+
+    let mut padded = built.tx.clone();
+    padded.output[change].value = confidential::Value::Explicit(30_001);
+    let e = reconciled(&padded, &built.prevouts).unwrap_err();
+    assert!(e.contains("the asset does not balance"), "{e}");
+
+    // The file understates the coin being spent.
+    let mut understated = built.prevouts.clone();
+    understated[spent_input].value = confidential::Value::Explicit(40_000);
+    let e = reconciled(&built.tx, &understated).unwrap_err();
+    assert!(e.contains("the asset does not balance"), "{e}");
+
+    // A value behind a commitment is unknown, not zero.
+    let commitment = confidential::Value::new_confidential_from_assetid(
+        &Secp256k1::new(),
+        30_000,
+        asset(A),
+        confidential::ValueBlindingFactor::from_slice(&[0x11; 32]).unwrap(),
+        confidential::AssetBlindingFactor::from_slice(&[0xee; 32]).unwrap(),
+    );
+    let mut blinded = built.tx.clone();
+    blinded.output[change].value = commitment;
+    let e = regulated_flows(&ctx, &blinded, &built.prevouts, &alice, &[bob]).unwrap_err();
+    assert!(e.contains(&format!("output {change}")) && e.contains("confidential value"), "{e}");
+    let mut blinded_coin = built.prevouts.clone();
+    blinded_coin[spent_input].value = commitment;
+    let e = regulated_flows(&ctx, &built.tx, &blinded_coin, &alice, &[bob]).unwrap_err();
+    assert!(e.contains(&format!("input {spent_input}")) && e.contains("confidential value"), "{e}");
+
+    // A coin of the asset that is not the signer's is not left out of the sum.
+    let e = regulated_flows(&ctx, &built.tx, &built.prevouts, &bob, &[alice, bob]).unwrap_err();
+    assert!(e.contains("not C_U of the key given"), "{e}");
+}
+
+/// `opendamp transfer-cosign`, the built binary: a transaction whose figures do
+/// not balance is refused before the signer is told what they are signing, and
+/// before anything is signed.
+#[test]
+fn the_tool_refuses_to_summarise_or_sign_a_transaction_that_does_not_balance() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    /// The issuer of the example snapshots, and the sender of the example request.
+    const ISSUER: &str = "56b328b30c8bf5839e24058747879408bdb36241dc9c2e7c619faa12b2920967";
+    const SENDER_SK: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+    const RECIPIENT: &str = "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766";
+    let example = |name: &str| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples").join(name).to_str().unwrap().to_string()
+    };
+    let snapshot = example("snapshot-seq0.json");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_opendamp"))
+            .args(args)
+            .args(["--snapshot", &snapshot, "--issuer-key", ISSUER])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    // The example transfer, laid out by the tool: 500,000,000 atoms spent,
+    // 200,000,000 paid, 300,000,000 back.
+    let (ok, stdout, stderr) = run(&["transfer-build", "--request", &example("transfer-request.json")]);
+    assert!(ok, "{stderr}");
+    let built: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let tx: Transaction = opendamp::elements::encode::deserialize(
+        &opendamp::hexutil::unhex(built["unsigned_tx"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let a_output = |owner: &str| {
+        built["a_outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["owner"] == owner)
+            .map(|o| o["output"].as_u64().unwrap() as usize)
+            .expect("an output of the asset")
+    };
+    let sender = built["whitelist_proofs"]["sender"]["key"].as_str().unwrap().to_string();
+    let (payment, change) = (a_output(RECIPIENT), a_output(&sender));
+    let spent_input = built["user_inputs"][0]["input"].as_u64().unwrap() as usize;
+
+    let dir = std::env::temp_dir().join(format!("opendamp-cosign-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cosign = |name: &str, tx: &Transaction, prevouts: &serde_json::Value| {
+        let file = dir.join(format!("{name}.json"));
+        let doc = serde_json::json!({
+            "tx": opendamp::hexutil::hex(&opendamp::elements::encode::serialize(tx)),
+            "prevouts": prevouts,
+        });
+        std::fs::write(&file, doc.to_string()).unwrap();
+        let result = run(&[
+            "transfer-cosign",
+            "--transaction",
+            file.to_str().unwrap(),
+            "--sender-privkey",
+            SENDER_SK,
+        ]);
+        let _ = std::fs::remove_file(&file);
+        result
+    };
+
+    let (ok, stdout, stderr) = cosign("as-built", &tx, &built["prevouts"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("500000000 atoms spent, 200000000 paid to others, 300000000 kept"),
+        "{stderr}"
+    );
+    let signed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_ne!(signed["tx"], built["unsigned_tx"], "the sender's witnesses are attached");
+
+    let with_value = |output: usize, value: u64| {
+        let mut tx = tx.clone();
+        tx.output[output].value = confidential::Value::Explicit(value);
+        tx
+    };
+    let mut understated = built["prevouts"].clone();
+    understated[spent_input]["value"] = serde_json::json!(400_000_000u64);
+    let cases = [
+        (
+            "overpaid",
+            cosign("overpaid", &with_value(payment, 500_000_001), &built["prevouts"]),
+            "pays out more than it takes in",
+        ),
+        (
+            "padded-change",
+            cosign("padded-change", &with_value(change, 300_000_001), &built["prevouts"]),
+            "the asset does not balance",
+        ),
+        (
+            "short-change",
+            cosign("short-change", &with_value(change, 299_999_999), &built["prevouts"]),
+            "the asset does not balance",
+        ),
+        (
+            "understated-coin",
+            cosign("understated-coin", &tx, &understated),
+            "the asset does not balance",
+        ),
+    ];
+    for (what, (ok, stdout, stderr), why) in cases {
+        assert!(!ok, "{what}: signed a transaction that does not balance:\n{stdout}");
+        assert!(stderr.contains(why), "{what}: {stderr}");
+        assert!(stdout.is_empty(), "{what}: {stdout}");
+        // Refused before the signer is told anything about it.
+        assert!(!stderr.contains("signing as"), "{what}: {stderr}");
+        assert!(!stderr.contains("atoms of the asset from"), "{what}: {stderr}");
+    }
+    let _ = std::fs::remove_dir(&dir);
 }

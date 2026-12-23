@@ -4,10 +4,13 @@
 //! Everything except broadcasting works with no node: a policy snapshot plus
 //! explicit UTXO data is enough (milestone M3).
 //!
-//! Every command that reads a snapshot authenticates it first: `--issuer-key X`
-//! names the issuer's update key, which the snapshot must name and its
-//! `issuer_sig` must verify under. `--allow-unsigned-snapshot` is the explicit
-//! way to use a snapshot that nothing authenticates.
+//! Every command that derives from a snapshot authenticates it first:
+//! `--issuer-key X` names the issuer's update key, which the snapshot must name
+//! and its `issuer_sig` must verify under. `--allow-unsigned-snapshot` is the
+//! explicit way to use a snapshot that nothing authenticates. `snapshot-sign`
+//! takes neither: it is what makes the signature, with `--issuer-privkey`.
+//!
+//! An option is given once. Only `--owner` and `--recipient` repeat.
 //!
 //!   opendamp derive   --snapshot S [--owner X]...
 //!   opendamp registry --snapshot S
@@ -42,9 +45,9 @@ use opendamp::tapscript::{
 };
 use opendamp::elements::{confidential, Transaction, TxOut};
 use opendamp::txbuild::{
-    attach_policy_verifier, budget_weight, build_transfer, checked_total, complete_issuer_op,
-    complete_issuer_op_recording, complete_transfer, cosign_transfer, covenant_env, regulated_flows,
-    sig_all_digest, sign_user_input, AInput, AOutput, Ctx, Flow, IssuerReq, PolicySpend,
+    attach_policy_verifier, budget_weight, build_transfer, complete_issuer_op,
+    complete_issuer_op_recording, complete_transfer, cosign_transfer, covenant_env, reconcile_flows,
+    regulated_flows, sig_all_digest, sign_user_input, AInput, AOutput, Ctx, Flow, IssuerReq, PolicySpend,
     TokenRecord, TransferReq,
 };
 
@@ -64,8 +67,9 @@ struct Args {
 
 fn usage() -> String {
     "usage: opendamp <derive|registry|vectors|transfer-build|transfer-finalize|\
-     transfer-cosign|issuer-update|halt|order-address|contract-verifier|snapshot-sign> \
-     --snapshot FILE (--issuer-key XONLY | --allow-unsigned-snapshot) [...] | \
+     transfer-cosign|issuer-update|halt|order-address|contract-verifier> \
+     --snapshot FILE (--issuer-key XONLY | --allow-unsigned-snapshot) [...]\n       \
+     opendamp snapshot-sign --snapshot FILE --issuer-privkey HEX [--out FILE]\n       \
      opendamp outpoint-key --txid TXID --vout N"
         .to_string()
 }
@@ -76,6 +80,10 @@ const ALLOW_UNSIGNED_SNAPSHOT: &str = "allow-unsigned-snapshot";
 /// Flags that are given bare, with no value after them.
 const SWITCHES: [&str; 1] = [ALLOW_UNSIGNED_SNAPSHOT];
 
+/// Options that list: each use adds a value. Every other option names one
+/// thing, and is given once.
+const REPEATABLE: [&str; 2] = ["owner", "recipient"];
+
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = args.into_iter();
     let cmd = it.next().ok_or_else(usage)?;
@@ -85,6 +93,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             .strip_prefix("--")
             .ok_or_else(|| format!("expected a --flag, got {a}"))?
             .to_string();
+        // Two values for an option that names one thing are a contradiction,
+        // and taking either would act on a key or a file the caller may not
+        // have meant: the first `--issuer-key` of two is not the pinned one.
+        if flags.contains_key(&name) && !REPEATABLE.contains(&name.as_str()) {
+            return Err(format!("--{name} is given more than once"));
+        }
         let values = flags.entry(name.clone()).or_default();
         if !SWITCHES.contains(&name.as_str()) {
             values.push(it.next().ok_or_else(|| format!("--{name} needs a value"))?);
@@ -133,12 +147,11 @@ impl Args {
 struct Snapshot {
     #[serde(default)]
     v: Option<u32>,
-    /// Accepted so a published snapshot round-trips, but not used: this build
-    /// derives nothing from the previous policy version. Named rather than
-    /// swallowed, because `deny_unknown_fields` would otherwise reject a
-    /// perfectly well-formed snapshot.
-    #[serde(default, rename = "prev_pi")]
-    _prev_pi: Option<serde_json::Value>,
+    /// The `pi` of the policy version this one follows, `null` at seq 0.
+    /// Nothing is derived from it; `issuer-update` holds the next snapshot's
+    /// to the `pi` of the one it updates.
+    #[serde(default)]
+    prev_pi: Option<String>,
     /// The declared policy commitment, checked against the recomputed one.
     #[serde(default)]
     pi: Option<String>,
@@ -166,6 +179,11 @@ fn default_tree() -> String {
     "dmt-v1".to_string()
 }
 
+/// A compatibility default, and the only network this tool ever supplies: a
+/// document with no `network` member has always been read as the testnet's,
+/// and goes on deriving the addresses it did. Another chain's document does
+/// not become a testnet one by losing the member while its `genesis` is still
+/// there: the testnet refuses any genesis but its own.
 fn default_network() -> String {
     "testnet".to_string()
 }
@@ -212,26 +230,51 @@ struct Whitelist {
 
 /// A whitelist entry: a bare key string for an unrestricted holder, or an object
 /// carrying the holder's height windows.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
 enum WhitelistEntry {
     Bare(String),
-    Windowed {
-        key: String,
-        /// Lockup: the holder cannot SPEND until this height is proven.
-        #[serde(default)]
-        send_after: u32,
-        /// Receive window (Reg S): the holder cannot RECEIVE until this height.
-        #[serde(default)]
-        recv_after: u32,
-    },
+    Windowed(WindowedEntry),
+}
+
+/// The object form of a whitelist entry. It states a key and two heights, and
+/// nothing else: a bound this build does not know (`send_until`, say) is a rule
+/// the covenant would not enforce, refused like an unknown predicate and for
+/// the same reason. The published form states both heights; one left out of a
+/// hand-written entry is 0, no bound.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowedEntry {
+    key: String,
+    /// Lockup: the holder cannot SPEND until this height is proven.
+    #[serde(default)]
+    send_after: u32,
+    /// Receive window (Reg S): the holder cannot RECEIVE until this height.
+    #[serde(default)]
+    recv_after: u32,
+}
+
+/// Each form is read as itself, so an object that is not an entry is refused
+/// for what is wrong with it (the member it should not have) and not for
+/// matching neither form.
+impl<'de> serde::Deserialize<'de> for WhitelistEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(key) => Ok(WhitelistEntry::Bare(key)),
+            object @ serde_json::Value::Object(_) => serde_json::from_value(object)
+                .map(WhitelistEntry::Windowed)
+                .map_err(|e| D::Error::custom(format!("a whitelist entry: {e}"))),
+            other => Err(D::Error::custom(format!(
+                "a whitelist entry is a key, or an object {{key, send_after, recv_after}}; got {other}"
+            ))),
+        }
+    }
 }
 
 impl WhitelistEntry {
     fn key_str(&self) -> &str {
         match self {
             WhitelistEntry::Bare(k) => k,
-            WhitelistEntry::Windowed { key, .. } => key,
+            WhitelistEntry::Windowed(e) => &e.key,
         }
     }
 
@@ -239,10 +282,10 @@ impl WhitelistEntry {
         let key = xonly(self.key_str())?.serialize();
         Ok(match self {
             WhitelistEntry::Bare(_) => dmt::Entry::unrestricted(key),
-            WhitelistEntry::Windowed { send_after, recv_after, .. } => dmt::Entry {
+            WhitelistEntry::Windowed(e) => dmt::Entry {
                 key,
-                send_after: *send_after,
-                recv_after: *recv_after,
+                send_after: e.send_after,
+                recv_after: e.recv_after,
             },
         })
     }
@@ -1072,33 +1115,31 @@ fn cmd_transfer_cosign(args: &Args) -> Result<(), String> {
         candidates.push(xonly(r)?);
     }
     // What is being signed, said before it is: a signer reads this the way
-    // they would read a transaction their own wallet showed them.
+    // they would read a transaction their own wallet showed them. The values
+    // are another party's, read from a file, so the figures are held to each
+    // other first: nothing is said, and nothing signed, about a transaction
+    // whose inputs do not equal its payments and change.
     let sender = public_key(&sk).map_err(|e| format!("--sender-privkey: {e}"))?;
-    // The values are another party's, read from a file: a total that wrapped
-    // would tell the signer they are spending and paying less than they are.
-    let mut spent = Vec::new();
-    let mut paid = Vec::new();
-    for flow in regulated_flows(&ctx, &tx, &prevouts, &sender, &candidates)? {
+    let flows = regulated_flows(&ctx, &tx, &prevouts, &sender, &candidates)?;
+    let totals = reconcile_flows(&flows).map_err(|e| format!("{path}: {e}"))?;
+    for flow in &flows {
         match flow {
             Flow::Input { index, value } => {
-                spent.push(value);
                 eprintln!("input {index}: {value} atoms of the asset from C_U({sender})");
             }
             Flow::Change { index, value } => {
                 eprintln!("output {index}: {value} atoms back to C_U({sender}) (change)");
             }
             Flow::Payment { index, to, value } => {
-                paid.push(value);
                 eprintln!("output {index}: {value} atoms of the asset to C_U({to})");
             }
         }
     }
-    let spent = checked_total(spent, "the values of the sender's inputs")?;
-    let paid = checked_total(paid, "the payments to other owners")?;
     eprintln!(
-        "signing as {sender}: {spent} atoms spent, {paid} paid to others, {} kept, \
-         nLockTime {}",
-        spent.saturating_sub(paid),
+        "signing as {sender}: {} atoms spent, {} paid to others, {} kept, nLockTime {}",
+        totals.spent,
+        totals.paid,
+        totals.kept,
         tx.lock_time.to_consensus_u32()
     );
     let (signed, report) = cosign_transfer(&ctx, &tx, &prevouts, &sk, &candidates, true)?;
@@ -1148,7 +1189,10 @@ fn cmd_issuer(args: &Args, halt: bool) -> Result<(), String> {
     let next = if halt {
         None
     } else {
-        Some(load_snapshot(args.one("next-snapshot")?, &trust)?.1)
+        let path = args.one("next-snapshot")?;
+        let (next_snap, next) = load_snapshot(path, &trust)?;
+        check_succession(&ctx, &next_snap, &next).map_err(|e| format!("{path}: {e}"))?;
+        Some(next)
     };
     let req = IssuerReq {
         verifier_outpoint: outpoint(
@@ -1208,6 +1252,26 @@ fn cmd_issuer(args: &Args, halt: bool) -> Result<(), String> {
     });
     println!("{doc}");
     Ok(())
+}
+
+/// That the snapshot an update moves the verifier to is the next version of the
+/// policy it moves it from, checked before anything is built or signed.
+///
+/// Both documents are authenticated by now, which shows each is the issuer's
+/// and nothing about how they relate: the issuer signs a snapshot for every
+/// asset they run and every version of each. Handed the wrong file, an update
+/// would sign the verifier over to a covenant compiled for another asset, or
+/// to a version no publisher will take.
+fn check_succession(current: &Ctx, next_snap: &Snapshot, next: &Ctx) -> Result<(), String> {
+    current.check_successor(next)?;
+    match &next_snap.prev_pi {
+        Some(prev) if !prev.trim().eq_ignore_ascii_case(&hex(&current.pi)) => Err(format!(
+            "the next policy states prev_pi {prev}, and the pi of the policy it would replace is \
+             {}: it follows some other version",
+            hex(&current.pi)
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Sign a snapshot as its issuer. The document comes back with `issuer_sig`
@@ -1447,6 +1511,102 @@ mod tests {
         let e = args(&["derive", "--snapshot"]).err().unwrap();
         assert_eq!(e, "--snapshot needs a value");
         assert!(args(&[]).err().unwrap().starts_with("usage:"));
+    }
+
+    #[test]
+    fn an_option_that_names_one_thing_is_given_once() {
+        for name in [
+            "snapshot", "next-snapshot", "issuer-key", "issuer-privkey", "sender-privkey", "request",
+            "transaction", "terms", "out", "to-spk", "unrecorded", "txid", "vout",
+        ] {
+            let flag = format!("--{name}");
+            // The same value twice is refused like two different ones: which
+            // was meant is not this parser's to decide.
+            for second in ["b", "a"] {
+                let e = args(&["derive", &flag, "a", &flag, second]).err().unwrap();
+                assert_eq!(e, format!("--{name} is given more than once"));
+            }
+            // Wherever the repeat falls among the other options.
+            let e = args(&["derive", &flag, "a", "--owner", "x", &flag, "b"]).err().unwrap();
+            assert_eq!(e, format!("--{name} is given more than once"));
+        }
+        let e = args(&["derive", "--allow-unsigned-snapshot", "--allow-unsigned-snapshot"]).err().unwrap();
+        assert_eq!(e, "--allow-unsigned-snapshot is given more than once");
+
+        // The options that list still list, in the order given.
+        let a = args(&[
+            "transfer-cosign", "--recipient", "r1", "--owner", "o1", "--recipient", "r2", "--owner", "o2",
+            "--recipient", "r1",
+        ])
+        .unwrap();
+        assert_eq!(a.many("recipient"), ["r1", "r2", "r1"]);
+        assert_eq!(a.many("owner"), ["o1", "o2"]);
+    }
+
+    #[test]
+    fn the_usage_names_every_command_and_what_snapshot_sign_takes() {
+        let usage = usage();
+        let lines: Vec<&str> = usage.lines().map(str::trim).collect();
+        assert_eq!(lines.len(), 3, "{usage}");
+        for command in [
+            "derive", "registry", "vectors", "transfer-build", "transfer-finalize", "transfer-cosign",
+            "issuer-update", "halt", "order-address", "contract-verifier",
+        ] {
+            assert!(lines[0].contains(command), "{command}: {usage}");
+        }
+        assert!(lines[0].contains("(--issuer-key XONLY | --allow-unsigned-snapshot)"), "{usage}");
+        assert!(!lines[0].contains("snapshot-sign"), "{usage}");
+        assert_eq!(lines[1], "opendamp snapshot-sign --snapshot FILE --issuer-privkey HEX [--out FILE]");
+        assert_eq!(lines[2], "opendamp outpoint-key --txid TXID --vout N");
+    }
+
+    fn whitelist(entries: serde_json::Value) -> Result<Whitelist, String> {
+        serde_json::from_value(json!({ "entries": entries })).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_whitelist_entry_is_a_key_or_a_key_with_its_two_heights() {
+        let key = public_key(&ISSUER_SK).unwrap();
+        let k = key.to_string();
+        let read = whitelist(json!([
+            k,
+            {"key": k, "send_after": 100, "recv_after": 200},
+            {"key": k, "recv_after": 300},
+            {"key": k},
+        ]))
+        .unwrap();
+        let entries: Vec<dmt::Entry> = read.entries.iter().map(|e| e.to_entry().unwrap()).collect();
+        let bounds: Vec<(u32, u32)> = entries.iter().map(|e| (e.send_after, e.recv_after)).collect();
+        assert_eq!(bounds, [(0, 0), (100, 200), (0, 300), (0, 0)]);
+        assert!(entries.iter().all(|e| e.key == key.serialize()));
+        assert!(read.entries.iter().all(|e| e.key_str() == k));
+    }
+
+    #[test]
+    fn a_whitelist_entry_with_a_member_no_program_reads_is_refused() {
+        let k = public_key(&ISSUER_SK).unwrap().to_string();
+        for member in ["send_until", "recv_until", "until", "class", "Key", "send_after "] {
+            let mut entry = json!({"key": k, "send_after": 100, "recv_after": 200});
+            entry[member] = json!(900);
+            let e = whitelist(json!([k, entry])).err().unwrap();
+            assert!(e.contains(&format!("a whitelist entry: unknown field `{member}`")), "{e}");
+        }
+        // An object is read as an entry and as nothing else, so what is wrong
+        // with one is named: a bound of the wrong type or out of range, no key.
+        for (entry, why) in [
+            (json!({"key": k, "send_after": "100"}), "invalid type"),
+            (json!({"key": k, "send_after": -1}), "invalid value"),
+            (json!({"key": k, "recv_after": 4294967296u64}), "invalid value"),
+            (json!({"send_after": 100, "recv_after": 200}), "missing field `key`"),
+            (json!({}), "missing field `key`"),
+        ] {
+            let e = whitelist(json!([entry])).err().unwrap();
+            assert!(e.contains("a whitelist entry: ") && e.contains(why), "{e}");
+        }
+        for other in [json!(7), json!(null), json!(true), json!([k])] {
+            let e = whitelist(json!([other])).err().unwrap();
+            assert!(e.contains("a whitelist entry is a key, or an object"), "{e}");
+        }
     }
 
     const ISSUER_SK: [u8; 32] = [9; 32];

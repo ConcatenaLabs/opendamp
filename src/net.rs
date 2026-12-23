@@ -164,6 +164,10 @@ mod tests {
     fn testnet_is_pinned_and_refuses_another_chains_genesis() {
         let net = Net::parse("testnet", None).unwrap();
         assert_eq!(hrps(&net), ("tb".to_string(), "tsqb".to_string()));
+        // The node's own base58 prefixes, not the Elements regtest defaults.
+        assert_eq!(net.address_params.p2pkh_prefix, 111);
+        assert_eq!(net.address_params.p2sh_prefix, 196);
+        assert_eq!(net.address_params.blinded_prefix, 70);
         assert_eq!(net.genesis.to_string(), SEQ_TESTNET_GENESIS);
         // Stating the testnet's own genesis is redundant, and fine.
         let stated = Net::parse("testnet", Some(SEQ_TESTNET_GENESIS)).unwrap();
@@ -177,6 +181,9 @@ mod tests {
         for name in ["regtest", "elementsregtest"] {
             let net = Net::parse(name, Some(SOME_GENESIS)).unwrap();
             assert_eq!(hrps(&net), ("ert".to_string(), "el".to_string()), "{name}");
+            assert_eq!(net.address_params.p2pkh_prefix, 235);
+            assert_eq!(net.address_params.p2sh_prefix, 75);
+            assert_eq!(net.address_params.blinded_prefix, 4);
             assert_eq!(net.genesis.to_string(), SOME_GENESIS);
             assert!(Net::parse(name, None).is_err(), "{name}");
         }
@@ -206,9 +213,14 @@ mod tests {
     fn the_three_networks_encode_addresses_differently() {
         let genesis = BlockHash::from_str(SOME_GENESIS).unwrap();
         let all = [Net::mainnet(genesis), Net::testnet(), Net::regtest(genesis)];
+        let base58 = |net: &Net| {
+            let p = net.address_params;
+            (p.p2pkh_prefix, p.p2sh_prefix, p.blinded_prefix)
+        };
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert_ne!(hrps(a), hrps(b));
+                assert_ne!(base58(a), base58(b));
             }
         }
     }

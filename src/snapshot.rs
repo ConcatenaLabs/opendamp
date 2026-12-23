@@ -115,6 +115,11 @@ pub fn issuer_update_key(doc: &Value) -> Result<XOnlyPublicKey, String> {
 
 /// The signature a document carries, if it carries one. An unsigned genesis
 /// snapshot is published with an empty `issuer_sig`, which reads as none.
+///
+/// A signature is exactly 128 hexadecimal digits and nothing else: no `0x`
+/// before them and no whitespace around them. That is what the publishing
+/// server's decoder takes, so a document one implementation reads as signed
+/// is never one the other refuses as malformed.
 fn issuer_sig(doc: &Value) -> Result<Option<Signature>, String> {
     let text = match doc.get(ISSUER_SIG) {
         None | Some(Value::Null) => return Ok(None),
@@ -122,6 +127,11 @@ fn issuer_sig(doc: &Value) -> Result<Option<Signature>, String> {
         Some(Value::String(s)) => s,
         Some(other) => return Err(format!("issuer_sig is 64-byte hex, got {other}")),
     };
+    if text.len() != 128 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "issuer_sig is 64-byte hex, 128 hexadecimal digits and nothing else, got {text:?}"
+        ));
+    }
     let bytes = unhex(text).map_err(|e| format!("issuer_sig is 64-byte hex: {e}"))?;
     Signature::from_slice(&bytes)
         .map(Some)
@@ -435,6 +445,47 @@ mod tests {
                 assert!(e.contains("issuer_sig is 64-byte hex"), "{e}");
             }
         }
+    }
+
+    /// The signature is read as the publishing server reads it: 128 hex digits
+    /// and nothing else. A valid signature dressed in anything a lenient
+    /// decoder would strip is a malformed one, not a signed document.
+    #[test]
+    fn a_signature_is_128_hex_digits_and_nothing_else() {
+        let pinned = issuer();
+        let good = signed_doc();
+        let sig = good[ISSUER_SIG].as_str().unwrap().to_string();
+        assert_eq!(sig.len(), 128);
+
+        let dressed = [
+            ("a 0x prefix", format!("0x{sig}")),
+            ("a 0X prefix", format!("0X{sig}")),
+            ("a 0x prefix in place of a byte", format!("0x{}", &sig[2..])),
+            ("a leading space", format!(" {sig}")),
+            ("a trailing space", format!("{sig} ")),
+            ("a trailing newline", format!("{sig}\n")),
+            ("a leading tab", format!("\t{sig}")),
+            ("whitespace in place of a byte", format!(" {} ", &sig[2..])),
+            ("a space inside", format!("{} {}", &sig[..64], &sig[64..])),
+            ("a sign", format!("+{}", &sig[1..])),
+            ("one digit too many", format!("{sig}0")),
+            ("one byte too many", format!("{sig}00")),
+            ("one digit too few", sig[..127].to_string()),
+            ("a digit outside ASCII", format!("{}\u{ff11}", &sig[..125])),
+        ];
+        for (what, bad) in dressed {
+            let mut doc = good.clone();
+            doc[ISSUER_SIG] = json!(bad);
+            for pin in [Some(&pinned), None] {
+                let e = authenticate(&doc, pin).expect_err(what);
+                assert!(e.contains("issuer_sig is 64-byte hex"), "{what}: {e}");
+            }
+        }
+
+        // Either case of a digit is the same digit, as it is to the server.
+        let mut upper = good.clone();
+        upper[ISSUER_SIG] = json!(sig.to_ascii_uppercase());
+        assert_eq!(authenticate(&upper, Some(&pinned)).unwrap(), Authenticity::Pinned);
     }
 
     #[test]

@@ -194,6 +194,69 @@ impl Ctx {
     pub fn verifier_spend(&self) -> &VerifierSpendInfo {
         &self.verifier_spend
     }
+
+    /// That `next` is a policy of the asset this one is a policy of, on the
+    /// same chain.
+    ///
+    /// An update moves q of V from `C_V(pi)` to `C_V(pi')`. What may differ
+    /// between the two is the policy: the lists, the limit, the contracts, the
+    /// sequence number. What the asset's contract fixes may not: the asset,
+    /// its verifier asset and amount, and the issuer's update key. A `next`
+    /// that differs in one of those compiles to a verifier that guards another
+    /// asset, expects another coin than the one it would be handed, or answers
+    /// to another key, and the update would park V under it for good. Nor may
+    /// the chain differ: the transaction is signed for this one.
+    pub fn check_same_asset(&self, next: &Ctx) -> Result<(), String> {
+        let differs = |what: &str, current: &dyn std::fmt::Display, next: &dyn std::fmt::Display| {
+            Err(format!(
+                "the next policy states {what} {next} and the current one {current}: an update                  moves the verifier between two versions of one asset's policy on one chain,                  and these are not that"
+            ))
+        };
+        let (a, b) = (&self.params, &next.params);
+        if a.asset_a != b.asset_a {
+            return differs("asset", &a.asset_a, &b.asset_a);
+        }
+        if a.asset_v != b.asset_v {
+            return differs("verifier_asset", &a.asset_v, &b.asset_v);
+        }
+        if a.q != b.q {
+            return differs("q", &a.q, &b.q);
+        }
+        if self.issuer_key != next.issuer_key {
+            return differs("issuer_update_key", &self.issuer_key, &next.issuer_key);
+        }
+        if self.net.address_params != next.net.address_params {
+            return differs(
+                "a network whose addresses read",
+                &self.net.address_params.bech_hrp,
+                &next.net.address_params.bech_hrp,
+            );
+        }
+        if self.net.genesis != next.net.genesis {
+            return differs("genesis", &self.net.genesis, &next.net.genesis);
+        }
+        Ok(())
+    }
+
+    /// That `next` is the policy version that follows this one: the same
+    /// asset on the same chain ([`Ctx::check_same_asset`]), and the next
+    /// sequence number.
+    ///
+    /// `seq` increments on every update (`DESIGN.md` section 3.1), by one: a
+    /// publisher refuses a snapshot whose `seq` is not its latest plus one. An
+    /// update signed to any other would put the verifier under a policy
+    /// nobody can publish, and until its snapshot is published no holder can
+    /// build a proof against it.
+    pub fn check_successor(&self, next: &Ctx) -> Result<(), String> {
+        self.check_same_asset(next)?;
+        if self.seq.checked_add(1) != Some(next.seq) {
+            return Err(format!(
+                "the next policy is seq {} and the current one seq {}: an update publishes the                  next sequence number, the current one plus one",
+                next.seq, self.seq
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A fully described explicit UTXO.
@@ -988,9 +1051,11 @@ pub enum Flow {
 
 /// Every input and output of the regulated asset in `tx`, from the sender's
 /// point of view, for a signer to read before `cosign_transfer` signs. Owners
-/// of outputs are resolved against `candidates` exactly as the cosigner does;
-/// an output of the asset that resolves to nobody is an error here too, so
-/// what is printed is what will be signed.
+/// of outputs are resolved against `candidates` exactly as the cosigner does.
+/// What the cosigner refuses about the asset's coins is an error here too (an
+/// input of it that is not the sender's, an output of it that resolves to
+/// nobody, a value behind a commitment), so what is printed is what will be
+/// signed, and [`reconcile_flows`] can hold the figures to each other.
 pub fn regulated_flows(
     ctx: &Ctx,
     tx: &Transaction,
@@ -1004,14 +1069,33 @@ pub fn regulated_flows(
         .iter()
         .map(|k| (ctx.cu_info(k).script_pubkey, *k))
         .collect();
+    // A value behind a commitment is not zero, and scoring it as zero would
+    // print totals for a transaction whose totals are unknown. The cosigner
+    // refuses one; so does the summary.
+    let explicit_value = |o: &TxOut, what: &str| {
+        o.value.explicit().ok_or_else(|| {
+            format!(
+                "{what} carries the regulated asset with a confidential value; the verifier \
+                 reads explicit assets and values only"
+            )
+        })
+    };
     let mut flows = Vec::new();
     for (index, prev) in prevouts.iter().enumerate().skip(1) {
-        if prev.asset.explicit() == Some(a) && prev.script_pubkey == cu_sender_spk {
-            flows.push(Flow::Input {
-                index,
-                value: prev.value.explicit().unwrap_or(0),
-            });
+        if prev.asset.explicit() != Some(a) {
+            continue;
         }
+        if prev.script_pubkey != cu_sender_spk {
+            return Err(format!(
+                "input {index} carries the regulated asset but is not C_U of the key given \
+                 ({sender}); every regulated input of one transfer has one owner, and \
+                 that owner signs"
+            ));
+        }
+        flows.push(Flow::Input {
+            index,
+            value: explicit_value(prev, &format!("input {index}"))?,
+        });
     }
     for (index, out) in tx.output.iter().enumerate().skip(1) {
         if out.asset.explicit() != Some(a) {
@@ -1022,7 +1106,7 @@ pub fn regulated_flows(
                 "fee output {index} carries the regulated asset; the covenant refuses to burn it"
             ));
         }
-        let value = out.value.explicit().unwrap_or(0);
+        let value = explicit_value(out, &format!("output {index}"))?;
         if out.script_pubkey == cu_sender_spk {
             flows.push(Flow::Change { index, value });
             continue;
@@ -1037,6 +1121,54 @@ pub fn regulated_flows(
         flows.push(Flow::Payment { index, to, value });
     }
     Ok(flows)
+}
+
+/// What a transaction moves of the regulated asset, from the sender's point of
+/// view: the three figures a signer is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTotals {
+    /// The sender's inputs.
+    pub spent: u64,
+    /// The payments to other owners.
+    pub paid: u64,
+    /// The change, back to the sender's own C_U: `spent - paid`, exactly.
+    pub kept: u64,
+}
+
+/// The totals of `flows`, or an error if they do not balance.
+///
+/// Every input of the asset is the sender's and every output of it is change
+/// or a payment, so the inputs equal the payments plus the change, to the
+/// atom. A transaction where they do not is one no node accepts, and a
+/// summary of it would be a guess: "kept" would be a difference the outputs do
+/// not carry. The values are another party's, read from a file, so each total
+/// is summed with the overflow checked and nothing is subtracted on trust.
+pub fn reconcile_flows(flows: &[Flow]) -> Result<FlowTotals, String> {
+    let (mut spent, mut paid, mut change) = (Vec::new(), Vec::new(), Vec::new());
+    for flow in flows {
+        match flow {
+            Flow::Input { value, .. } => spent.push(*value),
+            Flow::Payment { value, .. } => paid.push(*value),
+            Flow::Change { value, .. } => change.push(*value),
+        }
+    }
+    let spent = checked_total(spent, "the values of the sender's inputs")?;
+    let paid = checked_total(paid, "the payments to other owners")?;
+    let change = checked_total(change, "the outputs back to the sender")?;
+    let kept = spent.checked_sub(paid).ok_or_else(|| {
+        format!(
+            "the transaction pays {paid} atoms of the asset to other owners and spends only \
+             {spent} of the sender's: it pays out more than it takes in"
+        )
+    })?;
+    if change != kept {
+        return Err(format!(
+            "the sender's inputs hold {spent} atoms of the asset and {paid} are paid to other \
+             owners, which leaves {kept}, but the outputs back to the sender carry {change}: \
+             the asset does not balance"
+        ));
+    }
+    Ok(FlowTotals { spent, paid, kept })
 }
 
 /// Sign the OpenDAMP inputs of a transaction somebody else composed.
@@ -1403,7 +1535,13 @@ fn issuer_op(
     let old_cv = old_ctx.cv_info();
     let dest_spk = match (&req.halt_spk, new_ctx) {
         (Some(spk), _) => spk.clone(),
-        (None, Some(ctx)) => ctx.cv_info().script_pubkey.clone(),
+        (None, Some(ctx)) => {
+            // Checked before anything is built or signed. The sequence number
+            // is the caller's to hold a published snapshot to
+            // (`Ctx::check_successor`): G(I) does not read it.
+            old_ctx.check_same_asset(ctx)?;
+            ctx.cv_info().script_pubkey.clone()
+        }
         (None, None) => return Err("issuer op needs a new policy context or a halt script".into()),
     };
     let (fee_op, fee_asset, fee_value) = req.fee_utxo.clone();

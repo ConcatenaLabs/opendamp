@@ -78,6 +78,21 @@ not know is an error. `openampd`'s `derive_snapshot` and `derive_current` carry
 all three; `examples/snapshot-seq0.json` is a document in this form, and
 `examples/snapshot-contracts.json` the same policy listing the guarded order.
 
+A document that leaves `network` out is read as the testnet's. That is a
+compatibility default, and the only place the tool supplies a network: it has
+always read such a document that way, and one written without the member goes
+on deriving the addresses it always did. A document should name its network,
+as `openampd`'s do. The default cannot make another chain's document read as
+the testnet's with its `genesis` still in it, since the testnet refuses any
+genesis but its own.
+
+A whitelist entry is published in one of two shapes: a bare key for a holder
+with no height bound, and for a holder with one an object stating exactly
+`key`, `send_after` and `recv_after`, both heights, 0 for the one that does
+not bind. The tool reads a hand-written object that leaves a height out as 0
+for it, and refuses an object with any other member: an entry stating
+`send_until`, say, would be a bound no program enforces.
+
 **A snapshot is authenticated before anything is derived from it.** It decides
 every address: with another `verifier_asset`, another `q` or one more whitelist
 entry, `C_U(owner)` is a different script, and coins sent there answer to a
@@ -123,18 +138,28 @@ Nothing needs a node: the snapshot plus explicit coin data is enough, and what
 a command prints is broadcast with `sendrawtransaction`.
 
 Every command below that takes `--snapshot` also takes `--issuer-key X` or
-`--allow-unsigned-snapshot`, as above.
+`--allow-unsigned-snapshot`, as above, except `snapshot-sign`: it makes the
+signature the others check, so it takes the issuer's private key, and neither
+of those applies to it. An option is given once, and a second `--issuer-key`, `--snapshot`
+or any other that names one thing is an error, not a value silently dropped;
+only `--owner` and `--recipient`, which list, repeat.
+
+```
+opendamp <command> --snapshot FILE (--issuer-key XONLY | --allow-unsigned-snapshot) [...]
+opendamp snapshot-sign --snapshot FILE --issuer-privkey HEX [--out FILE]
+opendamp outpoint-key --txid TXID --vout N
+```
 
 | command | what it does |
 |---|---|
-| `snapshot-sign --snapshot S --issuer-privkey HEX [--out FILE]` | the snapshot with `issuer_sig` set: the issuer's signature over the document as they read it, which is what makes it the published form. It prints the snapshot hash and the signed message, and refuses a snapshot that would not load or that names another key |
+| `snapshot-sign --snapshot S --issuer-privkey HEX [--out FILE]` | the snapshot with `issuer_sig` set: the issuer's signature over the document as they read it, which is what makes it the published form. It prints the snapshot hash and the signed message, and refuses a snapshot that would not load or that names another key than the one `--issuer-privkey` controls. Neither `--issuer-key` nor `--allow-unsigned-snapshot` applies to it: there is no signature to check yet |
 | `derive --snapshot S [--owner X]...` | the policy's addresses and program identities: `C_V(pi)`, every `C_U(owner)`, the CMRs of the user, verifier and issuer programs, `pi` itself |
 | `registry --snapshot S` | the CMR pinning document a wallet or a registrar verifies programs against (`vectors/addresses.json` is the published one) |
 | `vectors --snapshot S [--out FILE]` | golden derivation vectors, so an independent implementation can check its taproot construction byte for byte |
 | `transfer-build --snapshot S --request R` | an unsigned transfer from a request file, with the sighash of each sender input, the outputs it spends (`prevouts`), and the whitelist proofs resolved -- what a signer that holds the key elsewhere needs |
 | `transfer-finalize --snapshot S --request R` | the same transfer built, signed with `sender_privkey` and `fee.privkey` from the request, and every covenant run locally before it is printed |
 | `transfer-cosign --snapshot S --transaction T --sender-privkey HEX [--recipient X]... [--out FILE]` | sign the OpenDAMP inputs of a transaction somebody else laid out (below) |
-| `issuer-update --snapshot S --next-snapshot S' --request R --issuer-privkey HEX` | move the verifier from policy `S` to policy `S'` |
+| `issuer-update --snapshot S --next-snapshot S' --request R --issuer-privkey HEX` | move the verifier from policy `S` to policy `S'`, which must be the next version of the same policy (below) |
 | `outpoint-key --txid T --vout N` | the policy key of an outpoint, as a snapshot's blacklist lists it |
 | `order-address --snapshot S --owner X --terms FILE` | the guarded order this policy recognises for an owner and a maker's terms: its address, script, data leaf and control block |
 | `contract-verifier --snapshot S --transaction T [--sender-privkey HEX] [--out FILE]` | the verifier's witness for a transaction somebody else laid out that moves the asset into, inside or out of a listed contract (below); with `--sender-privkey`, also the sender's signature on each of their `C_U` inputs |
@@ -147,6 +172,18 @@ one -- with its key and where its change goes. `locktime` is the height the
 transfer claims, which is how a lockup or a receive window is satisfied.
 `examples/issuer-request.json` is the issuer's, which needs only the verifier
 outpoint and a fee coin.
+
+**An update moves the verifier to the next version of the same policy.** Both
+snapshots of an `issuer-update` are authenticated, which shows each is the
+issuer's and nothing about how they relate: an issuer signs a snapshot for
+every asset they run and every version of each. So before a transaction is
+built or signed, `S'` is held to `S`. The two must state the same `asset`,
+`verifier_asset` and `q` and name the same issuer key, network and genesis:
+anything else compiles to a verifier that guards another asset or expects
+another coin than the one it would be handed, and the update would park V
+under it for good. `S'` must carry the next sequence number, `seq + 1`, which
+is the only one a publisher takes; and a `prev_pi` it states must be the `pi`
+of `S`.
 
 ### Halting and resuming
 
@@ -216,8 +253,13 @@ pays, the totals, the height claimed -- and names what a node would only
 reject: a verifier of
 another policy at input 0, a regulated input that is not the sender's, an
 output of the asset paying no candidate's `C_U`, a payment over the limit, a
-lockup or receive window the transaction's `nLockTime` does not claim. Every
-covenant is run locally before the result is written.
+lockup or receive window the transaction's `nLockTime` does not claim. The
+figures are another party's, so they are held to each other before any of
+them is shown: the sender's inputs must equal the payments to others plus the
+change back to the sender, to the atom. A transaction that pays out more of
+the asset than it spends, or whose change is not exactly what is left, is
+refused with nothing summarised and nothing signed. Every covenant is run
+locally before the result is written.
 
 ### Contracts
 

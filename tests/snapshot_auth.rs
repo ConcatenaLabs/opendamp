@@ -340,6 +340,280 @@ fn the_issuer_commands_hold_both_snapshots_to_the_issuers_own_key() {
     }
 }
 
+/// Authentication shows each snapshot is the issuer's, and nothing about how
+/// two of them relate: an issuer signs one for every asset they run and every
+/// version of each. An update is held to moving the verifier from a policy to
+/// the next version of the same policy on the same chain, and is refused,
+/// before a transaction is built or signed, when the next snapshot is not that.
+#[test]
+fn an_update_is_refused_unless_the_next_snapshot_follows_the_current_one() {
+    let issuer_sk = hex(&ISSUER_SK);
+    let request = example_path("issuer-request.json");
+    let update = |current: &Value, next: &Value, extra: &[&str]| {
+        let next = TempFile::new(next);
+        let mut args = vec![
+            "--issuer-privkey",
+            issuer_sk.as_str(),
+            "--request",
+            request.to_str().unwrap(),
+            "--next-snapshot",
+            next.path(),
+        ];
+        args.extend_from_slice(extra);
+        with_snapshot("issuer-update", current, &args)
+    };
+    #[track_caller]
+    fn refused_unsigned(run: &Run, why: &str) {
+        refused(run, why);
+        assert!(!run.stderr.contains("verifier moves to"), "{}", run.stderr);
+    }
+    // The next policy as the issuer drafts it, and the same draft signed. A
+    // draft that states another asset or seq is another policy, with another
+    // pi, so each edit drops the declared one: what is under test is how the
+    // two documents relate, not whether one is consistent with itself.
+    let draft = |edit: &dyn Fn(&mut Value)| {
+        let mut doc = without_sig(example("snapshot-seq1.json"));
+        doc.as_object_mut().unwrap().remove("pi");
+        edit(&mut doc);
+        doc
+    };
+    let sign = |mut doc: Value| {
+        doc["issuer_sig"] = json!(snapshot::sign(&doc, &ISSUER_SK).unwrap().0);
+        doc
+    };
+    let genesis = |n: u8| format!("{:064x}", n);
+
+    let edits: [(&str, &dyn Fn(&mut Value), &str); 9] = [
+        ("another asset", &|d: &mut Value| d["asset"] = json!("ab".repeat(32)), "the next policy states asset "),
+        (
+            "another verifier asset",
+            &|d: &mut Value| d["verifier_asset"] = json!("77".repeat(32)),
+            "the next policy states verifier_asset ",
+        ),
+        ("another q", &|d: &mut Value| d["q"] = json!(100_001), "the next policy states q 100001 and the current one 100000"),
+        (
+            "another network",
+            &|d: &mut Value| {
+                d["network"] = json!("regtest");
+                d["genesis"] = json!(format!("{:064x}", 7u8));
+            },
+            "the next policy states a network whose addresses read ert and the current one tb",
+        ),
+        ("the same seq", &|d: &mut Value| d["seq"] = json!(0), "the next policy is seq 0 and the current one seq 0"),
+        ("a skipped seq", &|d: &mut Value| d["seq"] = json!(2), "the next policy is seq 2 and the current one seq 0"),
+        (
+            "the last seq",
+            &|d: &mut Value| d["seq"] = json!(u64::MAX),
+            "the next policy is seq 18446744073709551615 and the current one seq 0",
+        ),
+        (
+            "another version's prev_pi",
+            &|d: &mut Value| d["prev_pi"] = json!("44".repeat(32)),
+            "the next policy states prev_pi 4444",
+        ),
+        (
+            "its own pi as prev_pi",
+            &|d: &mut Value| d["prev_pi"] = json!(example("snapshot-seq1.json")["pi"]),
+            "it follows some other version",
+        ),
+    ];
+    for (what, edit, why) in edits {
+        let next = draft(edit);
+        // As a draft, and as a snapshot the issuer really signed: a valid
+        // signature on the wrong document does not make it the right one.
+        let run = update(&signed(), &next, &[ALLOW]);
+        refused_unsigned(&run, why);
+        assert!(run.stderr.contains("is used unauthenticated"), "{what}: {}", run.stderr);
+        refused_unsigned(&update(&signed(), &sign(next), &[]), why);
+    }
+
+    // The same chain under another genesis is another chain.
+    let on_mainnet = |mut doc: Value, n: u8| {
+        doc["network"] = json!("mainnet");
+        doc["genesis"] = json!(genesis(n));
+        doc
+    };
+    let next = example("snapshot-seq1.json");
+    refused_unsigned(
+        &update(&on_mainnet(signed(), 7), &on_mainnet(next.clone(), 8), &[]),
+        "the next policy states genesis ",
+    );
+    // The network and its genesis are beside what the issuer signs, so a
+    // document moved to another chain still authenticates. This is the check
+    // that catches it.
+    refused_unsigned(
+        &update(&signed(), &on_mainnet(next.clone(), 7), &[]),
+        "the next policy states a network whose addresses read bc and the current one tb",
+    );
+
+    // An issuer's other policy of the same asset, signed and at the wrong seq.
+    refused_unsigned(
+        &update(&signed(), &example("snapshot-contracts.json"), &[]),
+        "the next policy is seq 0 and the current one seq 0",
+    );
+    // The update run backwards.
+    refused_unsigned(&update(&next, &signed(), &[]), "the next policy is seq 0 and the current one seq 1");
+
+    // What follows: the published next version, on the testnet and on a
+    // mainnet both documents name alike, whichever of its names each uses.
+    let run = update(&signed(), &next, &[]);
+    accepted(&run);
+    assert!(run.stderr.contains("verifier moves to tb1p"), "{}", run.stderr);
+    let mut as_sequentia = on_mainnet(next.clone(), 7);
+    as_sequentia["network"] = json!("sequentia");
+    let run = update(&on_mainnet(signed(), 7), &as_sequentia, &[]);
+    accepted(&run);
+    assert!(run.stderr.contains("verifier moves to bc1p"), "{}", run.stderr);
+    // A hand-written next policy may leave prev_pi out; one that states it is
+    // held to it, in either case of its digits.
+    let run = update(&signed(), &draft(&|d: &mut Value| d["prev_pi"] = json!(null)), &[ALLOW]);
+    accepted(&run);
+    let upper = signed()["pi"].as_str().unwrap().to_ascii_uppercase();
+    accepted(&update(&signed(), &draft(&|d: &mut Value| d["prev_pi"] = json!(upper)), &[ALLOW]));
+}
+
+/// A whitelist entry states a key and two heights. Anything else in it is a
+/// rule the covenant would not enforce, and the document is refused: when it is
+/// signed, and when it is read, however well it authenticates.
+#[test]
+fn a_whitelist_entry_stating_a_bound_this_build_does_not_enforce_is_refused() {
+    let issuer = issuer();
+    let issuer_sk = hex(&ISSUER_SK);
+    let key = signed()["predicates"]["whitelist"]["entries"][0].as_str().unwrap().to_string();
+    let windowed = signed()["predicates"]["whitelist"]["entries"][2].clone();
+    assert!(windowed.is_object(), "the example's third entry carries a window: {windowed}");
+
+    // The first entry, written as an object with no bound, is the same leaf as
+    // the bare key, so the roots and pi the document declares still hold: all
+    // that is wrong with each of these is the member no program reads.
+    let with_entry = |index: usize, entry: Value| {
+        let mut doc = without_sig(signed());
+        doc["predicates"]["whitelist"]["entries"][index] = entry;
+        doc
+    };
+    let unbounded = json!({"key": key, "send_after": 0, "recv_after": 0});
+    let extra = |mut entry: Value, member: &str, value: Value| {
+        entry[member] = value;
+        entry
+    };
+    let cases = [
+        ("send_until", with_entry(0, extra(unbounded.clone(), "send_until", json!(900)))),
+        ("recv_until", with_entry(0, extra(unbounded.clone(), "recv_until", json!(900)))),
+        ("class", with_entry(0, extra(unbounded.clone(), "class", json!("regs")))),
+        ("send_until", with_entry(2, extra(windowed.clone(), "send_until", json!(900)))),
+        ("Send_After", with_entry(0, extra(unbounded.clone(), "Send_After", json!(0)))),
+    ];
+    for (member, draft) in &cases {
+        let why = format!("a whitelist entry: unknown field `{member}`");
+
+        // The issuer is not handed a signature on it.
+        refused(&with_snapshot("snapshot-sign", draft, &["--issuer-privkey", &issuer_sk]), &why);
+
+        // Signed all the same, it authenticates, and is refused for what it states.
+        let mut published = draft.clone();
+        published["issuer_sig"] = json!(snapshot::sign(&published, &ISSUER_SK).unwrap().0);
+        assert_eq!(
+            snapshot::authenticate(&published, Some(&public_key(&ISSUER_SK))).unwrap(),
+            Authenticity::Pinned
+        );
+        for command in ["derive", "registry", "vectors", "transfer-cosign"] {
+            refused(&with_snapshot(command, &published, &["--issuer-key", &issuer]), &why);
+        }
+        refused(&derive(draft, &[ALLOW]), &why);
+    }
+
+    // The entry itself is fine: without the extra member it reads, and derives
+    // what the published document does.
+    let plain = derive(&with_entry(0, unbounded), &[ALLOW]);
+    accepted(&plain);
+    let published = derive(&signed(), &["--issuer-key", &issuer]);
+    accepted(&published);
+    assert_eq!(plain.stdout, published.stdout);
+
+    // And what is neither a key nor an entry is said to be neither.
+    for entry in [json!(7), json!(null), json!([key]), json!({"send_after": 5})] {
+        let run = derive(&with_entry(0, entry), &[ALLOW]);
+        assert!(!run.ok, "{}", run.stdout);
+        assert!(run.stderr.contains("a whitelist entry"), "{}", run.stderr);
+    }
+}
+
+/// An option that names one thing is given once. Taking the first of two would
+/// act on a key or a file the caller may not have meant, and say nothing.
+#[test]
+fn an_option_given_twice_is_refused_and_a_list_is_not() {
+    let issuer = issuer();
+    let other = public_key(&OTHER_SK).to_string();
+    let issuer_sk = hex(&ISSUER_SK);
+    let other_sk = hex(&OTHER_SK);
+    let unsigned = without_sig(signed());
+
+    // Whichever of the two is the right one.
+    for keys in [[&issuer, &other], [&other, &issuer], [&issuer, &issuer]] {
+        let run = derive(&signed(), &["--issuer-key", keys[0], "--issuer-key", keys[1]]);
+        refused(&run, "--issuer-key is given more than once");
+    }
+    let run = derive(&signed(), &["--issuer-key", &issuer, "--snapshot", "/nonexistent/other.json"]);
+    refused(&run, "--snapshot is given more than once");
+    refused(&derive(&unsigned, &[ALLOW, ALLOW]), "--allow-unsigned-snapshot is given more than once");
+    for keys in [[&issuer_sk, &other_sk], [&other_sk, &issuer_sk]] {
+        let run = with_snapshot(
+            "snapshot-sign",
+            &unsigned,
+            &["--issuer-privkey", keys[0], "--issuer-privkey", keys[1]],
+        );
+        refused(&run, "--issuer-privkey is given more than once");
+    }
+    let next = TempFile::new(&example("snapshot-seq1.json"));
+    let request = example_path("issuer-request.json");
+    let run = with_snapshot(
+        "issuer-update",
+        &signed(),
+        &[
+            "--issuer-privkey",
+            &issuer_sk,
+            "--request",
+            request.to_str().unwrap(),
+            "--next-snapshot",
+            next.path(),
+            "--next-snapshot",
+            next.path(),
+        ],
+    );
+    refused(&run, "--next-snapshot is given more than once");
+
+    // --owner lists, and each use adds one.
+    let owners = signed()["predicates"]["whitelist"]["entries"].clone();
+    let (first, second) = (owners[0].as_str().unwrap(), owners[1].as_str().unwrap());
+    let run = derive(&signed(), &["--issuer-key", &issuer, "--owner", first, "--owner", second]);
+    accepted(&run);
+    for owner in [first, second] {
+        assert!(run.stdout.contains(&format!("C_U({owner})")), "{}", run.stdout);
+    }
+}
+
+/// `snapshot-sign` is the one command that reads a snapshot and takes neither
+/// `--issuer-key` nor the opt-out, and the usage says so on a line of its own.
+#[test]
+fn the_usage_gives_snapshot_sign_its_own_line() {
+    let run = run(&[]);
+    assert!(!run.ok);
+    let usage: Vec<&str> = run.stderr.lines().map(str::trim).collect();
+    assert!(usage[0].starts_with("error: usage: opendamp <derive|"), "{}", run.stderr);
+    assert!(
+        usage[0].ends_with("--snapshot FILE (--issuer-key XONLY | --allow-unsigned-snapshot) [...]"),
+        "{}",
+        run.stderr
+    );
+    assert!(!usage[0].contains("snapshot-sign"), "{}", run.stderr);
+    assert!(
+        usage.contains(&"opendamp snapshot-sign --snapshot FILE --issuer-privkey HEX [--out FILE]"),
+        "{}",
+        run.stderr
+    );
+    assert!(usage.contains(&"opendamp outpoint-key --txid TXID --vout N"), "{}", run.stderr);
+}
+
 #[test]
 fn order_address_reads_an_authenticated_snapshot_and_refuses_a_tampered_one() {
     let listed = example("snapshot-contracts.json");
