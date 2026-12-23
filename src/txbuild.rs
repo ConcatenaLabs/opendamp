@@ -194,6 +194,69 @@ impl Ctx {
     pub fn verifier_spend(&self) -> &VerifierSpendInfo {
         &self.verifier_spend
     }
+
+    /// That `next` is a policy of the asset this one is a policy of, on the
+    /// same chain.
+    ///
+    /// An update moves q of V from `C_V(pi)` to `C_V(pi')`. What may differ
+    /// between the two is the policy: the lists, the limit, the contracts, the
+    /// sequence number. What the asset's contract fixes may not: the asset,
+    /// its verifier asset and amount, and the issuer's update key. A `next`
+    /// that differs in one of those compiles to a verifier that guards another
+    /// asset, expects another coin than the one it would be handed, or answers
+    /// to another key, and the update would park V under it for good. Nor may
+    /// the chain differ: the transaction is signed for this one.
+    pub fn check_same_asset(&self, next: &Ctx) -> Result<(), String> {
+        let differs = |what: &str, current: &dyn std::fmt::Display, next: &dyn std::fmt::Display| {
+            Err(format!(
+                "the next policy states {what} {next} and the current one {current}: an update                  moves the verifier between two versions of one asset's policy on one chain,                  and these are not that"
+            ))
+        };
+        let (a, b) = (&self.params, &next.params);
+        if a.asset_a != b.asset_a {
+            return differs("asset", &a.asset_a, &b.asset_a);
+        }
+        if a.asset_v != b.asset_v {
+            return differs("verifier_asset", &a.asset_v, &b.asset_v);
+        }
+        if a.q != b.q {
+            return differs("q", &a.q, &b.q);
+        }
+        if self.issuer_key != next.issuer_key {
+            return differs("issuer_update_key", &self.issuer_key, &next.issuer_key);
+        }
+        if self.net.address_params != next.net.address_params {
+            return differs(
+                "a network whose addresses read",
+                &self.net.address_params.bech_hrp,
+                &next.net.address_params.bech_hrp,
+            );
+        }
+        if self.net.genesis != next.net.genesis {
+            return differs("genesis", &self.net.genesis, &next.net.genesis);
+        }
+        Ok(())
+    }
+
+    /// That `next` is the policy version that follows this one: the same
+    /// asset on the same chain ([`Ctx::check_same_asset`]), and the next
+    /// sequence number.
+    ///
+    /// `seq` increments on every update (`DESIGN.md` section 3.1), by one: a
+    /// publisher refuses a snapshot whose `seq` is not its latest plus one. An
+    /// update signed to any other would put the verifier under a policy
+    /// nobody can publish, and until its snapshot is published no holder can
+    /// build a proof against it.
+    pub fn check_successor(&self, next: &Ctx) -> Result<(), String> {
+        self.check_same_asset(next)?;
+        if self.seq.checked_add(1) != Some(next.seq) {
+            return Err(format!(
+                "the next policy is seq {} and the current one seq {}: an update publishes the                  next sequence number, the current one plus one",
+                next.seq, self.seq
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A fully described explicit UTXO.
@@ -377,27 +440,50 @@ pub fn payments_to_others(
     Ok(total)
 }
 
+/// The total of a list of coin values, or an error if it does not fit a `u64`.
+///
+/// The values come from a request, a file or another party's transaction, and
+/// no real coins sum past `u64::MAX`. A plain sum would wrap in a release
+/// build: a total that came out small would refuse a transfer that is funded,
+/// and one that came out large enough would pass the funding check and commit
+/// to change that is not there.
+pub fn checked_total(
+    values: impl IntoIterator<Item = u64>,
+    what: &str,
+) -> Result<u64, String> {
+    values
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| format!("{what} overflow a u64: no real coins sum to that"))
+}
+
+/// What is left of a fee coin once the fee is paid.
+fn change_after_fee(fee_value: u64, fee_amount: u64) -> Result<u64, String> {
+    fee_value.checked_sub(fee_amount).ok_or_else(|| {
+        format!("the fee coin holds {fee_value} atoms, less than the fee of {fee_amount}")
+    })
+}
+
 pub fn build_transfer_unchecked(ctx: &Ctx, req: &TransferReq) -> Result<BuiltTransfer, String> {
     let cv = ctx.cv_info();
     let cu_sender = ctx.cu_info(&req.sender);
     let cu_recipient = ctx.cu_info(&req.recipient);
 
-    let total_in: u64 = req.sender_utxos.iter().map(|(_, v)| v).sum();
-    if total_in < req.amount {
-        return Err(format!(
+    let total_in = checked_total(
+        req.sender_utxos.iter().map(|(_, v)| *v),
+        "the sender's UTXO values",
+    )?;
+    let change = total_in.checked_sub(req.amount).ok_or_else(|| {
+        format!(
             "sender UTXOs hold {total_in} atoms of A, need {}",
             req.amount
-        ));
-    }
-    let change = total_in - req.amount;
+        )
+    })?;
     let (fee_op, fee_asset, fee_value) = req.fee_utxo.clone();
     if fee_asset == ctx.params.asset_a {
         return Err("fee must not be paid in the regulated asset".into());
     }
-    if fee_value < req.fee_amount {
-        return Err("fee UTXO smaller than fee".into());
-    }
-    let fee_change = fee_value - req.fee_amount;
+    let fee_change = change_after_fee(fee_value, req.fee_amount)?;
 
     // Inputs: [0] verifier, [1..] sender C_U inputs, [last] fee.
     let mut inputs = vec![plain_input(req.verifier_outpoint)];
@@ -555,8 +641,19 @@ pub const BUDGET_PER_WITNESS_BYTE: u64 = 4;
 const BUDGET_OFFSET: u64 = 50;
 const BUDGET_MAX: u64 = 4_000_050;
 
+/// The budget a witness stack of `stack_bytes` buys, in weight units. The cap
+/// is reached long before the arithmetic could overflow, and saturating keeps
+/// that true for any size.
+pub fn budget_weight(stack_bytes: usize) -> u64 {
+    u64::try_from(stack_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(BUDGET_PER_WITNESS_BYTE)
+        .saturating_add(BUDGET_OFFSET)
+        .min(BUDGET_MAX)
+}
+
 fn budget_milliweight(stack_bytes: usize) -> u64 {
-    (stack_bytes as u64 * BUDGET_PER_WITNESS_BYTE + BUDGET_OFFSET).min(BUDGET_MAX) * 1000
+    budget_weight(stack_bytes) * 1000
 }
 
 fn cost_milliweight(cost: simplicityhl::simplicity::Cost) -> u32 {
@@ -829,7 +926,7 @@ impl WitnessReport {
 
     /// Weight units the verifier program consumes (cost rounded up).
     pub fn verifier_weight(&self) -> usize {
-        (self.verifier_cost as usize + 999) / 1000
+        self.verifier_cost.div_ceil(1000) as usize
     }
 }
 
@@ -954,9 +1051,11 @@ pub enum Flow {
 
 /// Every input and output of the regulated asset in `tx`, from the sender's
 /// point of view, for a signer to read before `cosign_transfer` signs. Owners
-/// of outputs are resolved against `candidates` exactly as the cosigner does;
-/// an output of the asset that resolves to nobody is an error here too, so
-/// what is printed is what will be signed.
+/// of outputs are resolved against `candidates` exactly as the cosigner does.
+/// What the cosigner refuses about the asset's coins is an error here too (an
+/// input of it that is not the sender's, an output of it that resolves to
+/// nobody, a value behind a commitment), so what is printed is what will be
+/// signed, and [`reconcile_flows`] can hold the figures to each other.
 pub fn regulated_flows(
     ctx: &Ctx,
     tx: &Transaction,
@@ -970,14 +1069,33 @@ pub fn regulated_flows(
         .iter()
         .map(|k| (ctx.cu_info(k).script_pubkey, *k))
         .collect();
+    // A value behind a commitment is not zero, and scoring it as zero would
+    // print totals for a transaction whose totals are unknown. The cosigner
+    // refuses one; so does the summary.
+    let explicit_value = |o: &TxOut, what: &str| {
+        o.value.explicit().ok_or_else(|| {
+            format!(
+                "{what} carries the regulated asset with a confidential value; the verifier \
+                 reads explicit assets and values only"
+            )
+        })
+    };
     let mut flows = Vec::new();
     for (index, prev) in prevouts.iter().enumerate().skip(1) {
-        if prev.asset.explicit() == Some(a) && prev.script_pubkey == cu_sender_spk {
-            flows.push(Flow::Input {
-                index,
-                value: prev.value.explicit().unwrap_or(0),
-            });
+        if prev.asset.explicit() != Some(a) {
+            continue;
         }
+        if prev.script_pubkey != cu_sender_spk {
+            return Err(format!(
+                "input {index} carries the regulated asset but is not C_U of the key given \
+                 ({sender}); every regulated input of one transfer has one owner, and \
+                 that owner signs"
+            ));
+        }
+        flows.push(Flow::Input {
+            index,
+            value: explicit_value(prev, &format!("input {index}"))?,
+        });
     }
     for (index, out) in tx.output.iter().enumerate().skip(1) {
         if out.asset.explicit() != Some(a) {
@@ -988,7 +1106,7 @@ pub fn regulated_flows(
                 "fee output {index} carries the regulated asset; the covenant refuses to burn it"
             ));
         }
-        let value = out.value.explicit().unwrap_or(0);
+        let value = explicit_value(out, &format!("output {index}"))?;
         if out.script_pubkey == cu_sender_spk {
             flows.push(Flow::Change { index, value });
             continue;
@@ -1003,6 +1121,54 @@ pub fn regulated_flows(
         flows.push(Flow::Payment { index, to, value });
     }
     Ok(flows)
+}
+
+/// What a transaction moves of the regulated asset, from the sender's point of
+/// view: the three figures a signer is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTotals {
+    /// The sender's inputs.
+    pub spent: u64,
+    /// The payments to other owners.
+    pub paid: u64,
+    /// The change, back to the sender's own C_U: `spent - paid`, exactly.
+    pub kept: u64,
+}
+
+/// The totals of `flows`, or an error if they do not balance.
+///
+/// Every input of the asset is the sender's and every output of it is change
+/// or a payment, so the inputs equal the payments plus the change, to the
+/// atom. A transaction where they do not is one no node accepts, and a
+/// summary of it would be a guess: "kept" would be a difference the outputs do
+/// not carry. The values are another party's, read from a file, so each total
+/// is summed with the overflow checked and nothing is subtracted on trust.
+pub fn reconcile_flows(flows: &[Flow]) -> Result<FlowTotals, String> {
+    let (mut spent, mut paid, mut change) = (Vec::new(), Vec::new(), Vec::new());
+    for flow in flows {
+        match flow {
+            Flow::Input { value, .. } => spent.push(*value),
+            Flow::Payment { value, .. } => paid.push(*value),
+            Flow::Change { value, .. } => change.push(*value),
+        }
+    }
+    let spent = checked_total(spent, "the values of the sender's inputs")?;
+    let paid = checked_total(paid, "the payments to other owners")?;
+    let change = checked_total(change, "the outputs back to the sender")?;
+    let kept = spent.checked_sub(paid).ok_or_else(|| {
+        format!(
+            "the transaction pays {paid} atoms of the asset to other owners and spends only \
+             {spent} of the sender's: it pays out more than it takes in"
+        )
+    })?;
+    if change != kept {
+        return Err(format!(
+            "the sender's inputs hold {spent} atoms of the asset and {paid} are paid to other \
+             owners, which leaves {kept}, but the outputs back to the sender carry {change}: \
+             the asset does not balance"
+        ));
+    }
+    Ok(FlowTotals { spent, paid, kept })
 }
 
 /// Sign the OpenDAMP inputs of a transaction somebody else composed.
@@ -1369,14 +1535,17 @@ fn issuer_op(
     let old_cv = old_ctx.cv_info();
     let dest_spk = match (&req.halt_spk, new_ctx) {
         (Some(spk), _) => spk.clone(),
-        (None, Some(ctx)) => ctx.cv_info().script_pubkey.clone(),
+        (None, Some(ctx)) => {
+            // Checked before anything is built or signed. The sequence number
+            // is the caller's to hold a published snapshot to
+            // (`Ctx::check_successor`): G(I) does not read it.
+            old_ctx.check_same_asset(ctx)?;
+            ctx.cv_info().script_pubkey.clone()
+        }
         (None, None) => return Err("issuer op needs a new policy context or a halt script".into()),
     };
     let (fee_op, fee_asset, fee_value) = req.fee_utxo.clone();
-    if fee_value < req.fee_amount {
-        return Err("fee UTXO smaller than fee".into());
-    }
-    let fee_change = fee_value - req.fee_amount;
+    let fee_change = change_after_fee(fee_value, req.fee_amount)?;
 
     let mut inputs = vec![plain_input(req.verifier_outpoint)];
     let mut prevouts = vec![explicit_out(

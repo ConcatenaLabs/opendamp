@@ -417,8 +417,11 @@ publication as a first-class obligation:
         "windows": [...],
         "contracts": [<template hash>, ...]
       },
-      "issuer_sig": <BIP340 over H_"OpenDAMP/snapshot/v1"(canonical-json-without-sig)>
+      "issuer_sig": <BIP340 over H_"OpenDAMP/snapshot/v1"(SHA256(canonical-json-without-sig))>
     }
+
+The canonical form and the checks a tool makes before it derives anything from
+a snapshot are specified in `SPEC-dmt-v1.md` section 10.
 
 Every version is content-addressed and published through the asset registry
 and the operator transparency log (hash-chained, anchored on-chain), and

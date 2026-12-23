@@ -23,10 +23,13 @@ path = "src/bin/opendamp.rs"
 # `simplicityhl` and `simplicity-lang` name crates.io `elements 0.25`, so a
 # patch is the only way to give all of them, and this crate, the same Sequentia
 # build of it. The same patch, at the same SWK commit, as smplx declares (its
-# SEQUENTIA.md). A patch applies only in the workspace that declares it: a
-# project depending on this crate declares it too.
+# SEQUENTIA.md). This commit reads the round witness a block header carries
+# after its proof from the proof-of-stake finality height on (testnet block
+# 265,500); an earlier one fails on every block from there. A patch applies
+# only in the workspace that declares it: a project depending on this crate
+# declares it too.
 [patch.crates-io]
-elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "87a9f5e7f98356a2c00712884019079566aacfec" }
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771" }
 
 [profile.dev]
 # The BitMachine and secp are slow unoptimized; covenant tests run much faster with opt.

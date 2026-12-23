@@ -307,3 +307,147 @@ The same principle governs the snapshot as a whole: the CLI parses it with
 `deny_unknown_fields`, so a predicate this build cannot enforce is a hard error
 rather than a silently ignored field. An issuer must not be able to publish a
 rule that does not bind.
+
+That reaches into the whitelist entries. An entry is published in one of two
+shapes and no other:
+
+```
+"<key>"                                                  no height bound
+{"key": "<key>", "send_after": h, "recv_after": h'}      a bound: both heights, 0 for the one that does not bind
+```
+
+A bounded entry states exactly those three members. A reader may take a
+hand-written object that omits a height as 0 for it; it must refuse an object
+with any other member, since a bound it does not know (`send_until`, say) is a
+rule no leaf commits to. Which shape an entry is written in is part of the
+bytes the issuer signs (section 10), so a publisher writes the bare key for an
+entry with no bound and the object only for one that has a bound.
+
+### Policy versions
+
+`seq` starts at 0 and increments by one on every update, and `prev_pi` is the
+`pi` of the version before, `null` at seq 0. A tool that signs an update from
+one snapshot to the next checks, before it builds the transaction, that the
+next one
+
+- states the same `asset`, `verifier_asset` and `q`, and is read under the same
+  issuer key, network and genesis,
+- has `seq` equal to the current `seq + 1`, and
+- states, if it states a `prev_pi`, the current `pi`.
+
+The signature of section 10 does not stand in for this. It shows each snapshot
+is the issuer's; an issuer signs one for every asset and every version, and
+the network and genesis are not signed at all.
+
+## 10. Snapshot authentication
+
+Sections 1 to 9 make a snapshot checkable against itself: both roots and `pi`
+are recomputed from the entries. That shows a document is consistent, not whose
+it is. A snapshot decides which covenant every address derives from, and
+`pi` does not commit to the verifier asset or its amount, so a document with
+another `verifier_asset` or `q` is every bit as consistent and derives a
+`C_U(owner)` whose coins the issuer's verifier does not guard. A tool must
+therefore know a snapshot is the issuer's before it derives anything from it.
+
+### The signed message
+
+```
+canonical  = the snapshot document as JSON, with
+               - `issuer_sig`, `issuer_update_key`, `network` and `genesis`
+                 removed from the top-level object,
+               - the members of every object in ascending bytewise order of
+                 their names,
+               - no whitespace,
+               - numbers as plain decimal integers,
+               - strings as they stand, between double quotes
+hash       = SHA256( canonical )                           the content address
+msg        = SHA256( SHA256(tag) || SHA256(tag) || hash )  tag = "OpenDAMP/snapshot/v1"
+issuer_sig = the BIP340 signature of msg under issuer_update_key, 64 bytes, hex
+```
+
+`msg` is a BIP340-style tagged hash of the content hash, not of the canonical
+bytes themselves: a signer can be handed 32 bytes, and a publisher can index a
+snapshot by the same hash the signature commits to.
+
+The canonical form is the document **as published**. A member that is absent
+is absent from the signed bytes, and one that is `null` is `null` in them. The
+published form states every member (`prev_pi`, `limit` and `windows` as `null`
+when there is nothing to state, a whitelist entry with no window as a bare key
+and one with a window as an object carrying both heights), so a document
+rewritten by hand into an equivalent shape no longer verifies. This is the
+serialization `openampd` stores and serves, and a snapshot it published
+verifies byte for byte.
+
+A snapshot states hex strings, identifiers and whole numbers. A document
+holding a number with a fraction or an exponent, or a string containing
+anything a JSON writer might escape (a character outside printable ASCII, `"`,
+`\`, `<`, `>`, `&`), has **no canonical form** and cannot be signed or
+verified. JSON writers disagree about exactly those cases, and refusing them
+is what lets two implementations never disagree about the bytes.
+
+Three members sit beside the snapshot in the document a derivation reads and
+are **not signed**, because the published snapshot does not carry them.
+`issuer_update_key` needs no signature: it is the key the signature is checked
+under. `network` and `genesis` decide how an address is encoded and which
+chain's sighash a witness commits to; a wrong one yields an address in another
+chain's format and signatures no node on the right chain accepts, and changes
+nothing about the policy.
+
+`network` is `mainnet` (also written `sequentia`), `testnet` or `regtest`
+(also written `elementsregtest`), spelt exactly so; any other value is an
+error. `genesis` is required on mainnet and regtest, and on the testnet, whose
+genesis is fixed, it is optional and must be the testnet's when stated. A
+document with no `network` member is read as `testnet`. That is a
+compatibility default, so that a document written without the member goes on
+deriving the addresses it always has, and nothing more: a publisher states
+`network` on every document it writes, and a reader supplies no other default
+for it.
+
+Golden vector, the snapshot `openampd` pins its own serialization with:
+
+```
+canonical = {"asset":"1111111111111111111111111111111111111111111111111111111111111111","pi":"7bdf6d16e0972d0d5324cdc78c3dd4b6553e5c3c50fb17d33e67ecc1917863e5","predicates":{"blacklist":{"entries":["dead7603eb8f756e0eb3afc21be8c6595b9be48c0f362de122dbb649f2005aad"],"root":"499599756f50dd571eafdf0eba9cf6cd40a549934f23c98721c6b03e7e02657e"},"limit":500000,"whitelist":{"entries":["5555555555555555555555555555555555555555555555555555555555555555"],"root":"fb2b848c2ac275155613e3c9f01a2dac9d04e52ad0882fd40bc5e93c1f44fe2d"},"windows":null},"prev_pi":null,"q":1000,"seq":0,"tree":"dmt-v1","v":1,"verifier_asset":"9999999999999999999999999999999999999999999999999999999999999999"}
+hash      = 165420c88662e76ab319d09b88b02f38290efc27f5bd50cf08a3e61d3777c998
+msg       = bff956ac8cddaa6a272e6232b7bc881092a689acf2a2826f1635f320da5704fa
+```
+
+The three snapshots in `examples/` carry their issuer's signature. That issuer
+is a test key, `09` repeated 32 times, and BIP340 signing with no auxiliary
+randomness is deterministic, so an implementation can reproduce each
+`issuer_sig` exactly.
+
+### What a tool checks
+
+The issuer's update key is taken from **outside the document**: the asset's
+registry contract commits to it (`DESIGN.md` section 5), so it follows from the
+asset id. A document that names a key and is signed with that key shows only
+that it is intact, since whoever wrote it chose both.
+
+| pinned key | `issuer_sig` | outcome |
+|---|---|---|
+| given | verifies under it, and the document names it | authenticated |
+| given | absent | refused, unless the caller explicitly allows an unsigned snapshot |
+| given | the document names another key | **refused, always** |
+| none | verifies under the key the document names | refused, unless explicitly allowed |
+| none | absent | refused, unless explicitly allowed |
+| either | present and does not verify under the key the document names | **refused, always** |
+
+An `issuer_sig` that is `null` or the empty string is absent: an unsigned
+genesis snapshot is published with an empty one. A signature is exactly 128
+hexadecimal digits, in either case, and nothing else: no `0x` before them and
+no whitespace before, after or among them. That is what Go's
+`hex.DecodeString` takes, which is how `openampd` reads the member, so the two
+implementations agree on which documents are signed. Anything else is a
+malformed signature and the document is refused, always, as one whose
+signature does not verify is.
+
+Allowing an unsigned snapshot waives the proof and never a disproof, which is
+why the two **always** rows do not depend on it. It exists for the two
+documents nothing can authenticate: an issuer's own draft before it is signed,
+and a genesis snapshot published unsigned, for which the binding fact is the
+verifier output on chain (`DESIGN.md` section 5). A tool that proceeds on one
+says so.
+
+The check comes before interpretation, and on the same parsed document: the
+fields a tool derives from are read from the value whose bytes were verified,
+never from a second reading of the file.
